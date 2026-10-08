@@ -326,7 +326,7 @@ docker run --rm ghcr.io/nboley/fragments-h5:$VERSION python -c "
 import importlib.metadata as md
 import fragments_h5._build_revision as br
 print('dist version  :', md.version('fragments_h5'))
-print('baked revision:', br.BUILD_CODE_REVISION)"
+print('baked revision:', br.REVISION)"
 ```
 
 This is not optional flourish: an image can be built from a tree ahead of its
