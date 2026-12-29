@@ -458,6 +458,16 @@ class FragmentsH5:
         )
 
     @cached_property
+    def has_mapq(self):
+        # Before 3.0.0 the mapq dataset was written unconditionally, filled with
+        # the 255 "unknown" sentinel even for input that carries no MAPQ at all
+        # (TSV/BED with fewer than 8 columns). Such a file reports True here, so
+        # this answers "is the dataset present", not "are the values real".
+        return any(
+            "mapq" in self.data[contig] for contig in self.data.keys()
+        )
+
+    @cached_property
     def has_gc(self):
         return any(
             "gc" in self.data[contig] for contig in self.data.keys()
@@ -650,6 +660,8 @@ class FragmentsH5:
         supp_data = {}
 
         if return_mapqs:
+            if "mapq" not in self.data[contig]:
+                raise ValueError("The referenced h5 file does not contain mapq info.")
             supp_data["mapq"] = numpy.empty((slice_len, 2))
             self.data[contig]["mapq"].read_direct(
                 supp_data["mapq"], source_sel=indices_slice
@@ -715,7 +727,7 @@ class FragmentsH5:
         start=None,
         stop=None,
         max_frag_len=None,
-        return_mapqs=True,
+        return_mapqs=None,
         return_gc=False,
         return_strand=True,
         return_methyl=None,
@@ -731,6 +743,8 @@ class FragmentsH5:
 
         .. warning:: this is MUCH slower than using .fetch_array()
         """
+        if return_mapqs is None:
+            return_mapqs = self.has_mapq
         if contig is None:
             assert start is None and stop is None
             contigs = list(self.contig_lengths.keys())
@@ -785,7 +799,7 @@ class FragmentsH5:
             for frag_start, frag_stop, mapq, gc, strand, num_cpgs, num_meth_cpgs, fec in zip(
                 frag_starts,
                 frag_stops,
-                supp_data["mapq"],
+                supp_data.get("mapq", [(-1, -1)] * len(frag_starts)),
                 supp_data.get("gc", [None] * len(frag_starts)),
                 supp_data.get("strand", [None] * len(frag_starts)),
                 supp_data.get("num_cpgs", [None] * len(frag_starts)),
@@ -849,6 +863,7 @@ class SubBuildArgs:
     read_gc: bool
     read_strand: bool
     read_methyl: bool
+    read_mapq: bool
     set_mapq_255_to_none: bool
     include_duplicates: bool
     store_fragment_end_clipped: bool
@@ -880,6 +895,7 @@ def build_sub_fragments_h5(args):
     read_gc = args.read_gc
     read_strand = args.read_strand
     read_methyl = args.read_methyl
+    read_mapq = args.read_mapq
     set_mapq_255_to_none = args.set_mapq_255_to_none
     include_duplicates = args.include_duplicates
     store_fragment_end_clipped = args.store_fragment_end_clipped
@@ -938,7 +954,8 @@ def build_sub_fragments_h5(args):
             if ff % CHUNK_SIZE == 0:
                 starts_arr.resize(starts_arr.shape[0] + CHUNK_SIZE)
                 lengths_arr.resize(lengths_arr.shape[0] + CHUNK_SIZE)
-                mapq_arr.resize((mapq_arr.shape[0] + CHUNK_SIZE, 2))
+                if read_mapq:
+                    mapq_arr.resize((mapq_arr.shape[0] + CHUNK_SIZE, 2))
                 if read_gc:
                     gc_arr.resize(gc_arr.shape[0] + CHUNK_SIZE)
                 if read_strand:
@@ -953,27 +970,28 @@ def build_sub_fragments_h5(args):
             starts_arr[ff] = fragment.start
             lengths_arr[ff] = fragment.length
 
-            # TODO: Explore if mutating Fragment objects (which use __slots__ and are dataclasses) 
+            # TODO: Explore if mutating Fragment objects (which use __slots__ and are dataclasses)
             # violates the immutability design pattern and should be refactored.
-            if fragment.mapq1 == 255:
-                if set_mapq_255_to_none:
-                    fragment.mapq1 = None
-                else:
-                    assert False, (
-                        f"{fragment} has MAPQ1 of 255. Make sure this is as intended, "
-                        f"and retry with set_mapq_255_to_none=True"
-                    )
-            if fragment.mapq2 == 255:
-                if set_mapq_255_to_none:
-                    fragment.mapq2 = None
-                else:
-                    assert False, (
-                        f"{fragment} has MAPQ2 of 255. Make sure this is as intended,"
-                        f" and retry with set_mapq_255_to_none=True"
-                    )
+            if read_mapq:
+                if fragment.mapq1 == 255:
+                    if set_mapq_255_to_none:
+                        fragment.mapq1 = None
+                    else:
+                        assert False, (
+                            f"{fragment} has MAPQ1 of 255. Make sure this is as intended, "
+                            f"and retry with set_mapq_255_to_none=True"
+                        )
+                if fragment.mapq2 == 255:
+                    if set_mapq_255_to_none:
+                        fragment.mapq2 = None
+                    else:
+                        assert False, (
+                            f"{fragment} has MAPQ2 of 255. Make sure this is as intended,"
+                            f" and retry with set_mapq_255_to_none=True"
+                        )
 
-            mapq_arr[ff, 0] = 255 if fragment.mapq1 is None else fragment.mapq1
-            mapq_arr[ff, 1] = 255 if fragment.mapq2 is None else fragment.mapq2
+                mapq_arr[ff, 0] = 255 if fragment.mapq1 is None else fragment.mapq1
+                mapq_arr[ff, 1] = 255 if fragment.mapq2 is None else fragment.mapq2
 
             if read_gc:
                 if not ((fragment.gc is None or numpy.isnan(fragment.gc)) or 0 <= fragment.gc <= 1):
@@ -1026,7 +1044,8 @@ def build_sub_fragments_h5(args):
         assert MAX_FRAG_LENGTH <= 2 ** 16 - 1
 
         mk_dataset(f"data/{output_contig}/lengths", lengths_arr, "uint16")
-        mk_dataset(f"data/{output_contig}/mapq", mapq_arr, "uint8")
+        if read_mapq:
+            mk_dataset(f"data/{output_contig}/mapq", mapq_arr, "uint8")
         if read_gc:
             mk_dataset(f"data/{output_contig}/gc", gc_arr, "uint8")
         if read_strand:
@@ -1075,6 +1094,7 @@ def build_fragments_h5(
     # file containing information about the cell barcodes
     read_strand=True,
     read_methyl=False,
+    read_mapq=True,
     # treat the bam as single ended reads
     single_end=False,
     se_max_fragment_length=None,
@@ -1163,9 +1183,20 @@ def build_fragments_h5(
 
         if num_columns >= 8:
             logger.info(f"TSV/BED file has {num_columns} columns; parsing MAPQ from columns 7-8")
-        elif set_mapq_255_to_none:
-            logger.warning("--set-mapq-255-to-none flag is meaningless for TSV/BED input without MAPQ columns; ignoring")
-            set_mapq_255_to_none = False
+        else:
+            # The input carries no MAPQ at all: tsv_to_fragments records mapq1=None
+            # for every fragment. Before 3.0.0 that was still written out as a full
+            # dataset of the 255 "unknown" sentinel, which made it impossible for a
+            # reader to tell "no MAPQ" from "MAPQ present".
+            if read_mapq:
+                logger.warning(
+                    f"TSV/BED file has {num_columns} columns (MAPQ requires 8); "
+                    "forcing read_mapq=False"
+                )
+                read_mapq = False
+            if set_mapq_255_to_none:
+                logger.warning("--set-mapq-255-to-none flag is meaningless for TSV/BED input without MAPQ columns; ignoring")
+                set_mapq_255_to_none = False
 
         bam_header_str = ""
         with pysam.FastaFile(fasta_filename) as fasta_fp:
@@ -1260,6 +1291,7 @@ def build_fragments_h5(
                     read_gc=read_gc,
                     read_strand=read_strand,
                     read_methyl=read_methyl,
+                    read_mapq=read_mapq,
                     set_mapq_255_to_none=set_mapq_255_to_none,
                     include_duplicates=include_duplicates,
                     store_fragment_end_clipped=store_fragment_end_clipped,

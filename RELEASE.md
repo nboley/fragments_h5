@@ -16,7 +16,7 @@ release artifacts.
 
 ## Current Version
 
-The version is automatically read from `pyproject.toml` (currently **2.16.0**).
+The version is automatically read from `pyproject.toml` (currently **3.0.0**).
 
 This line was stale at **2.12.1** through the v2.13.0–v2.14.0 releases. It is a hand-edited
 duplicate of a value that `pyproject.toml` already owns, so it rots silently. Treat
@@ -24,6 +24,34 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
 `git show v<VERSION>:pyproject.toml | grep '^version'`.
 
 ## Changelog
+
+### v3.0.0 (2026-12-28)
+
+**Breaking:**
+- The `mapq` dataset is now written only when the input actually carries MAPQ. It was
+  previously written unconditionally, so a TSV/BED build with fewer than 8 columns — which
+  carries no MAPQ at all, since `tsv_to_fragments` records `mapq1=None` for every fragment —
+  still produced a full dataset of the 255 "unknown" sentinel. A reader could not tell
+  "no MAPQ" from "MAPQ present", which is what motivated this change.
+- `FragmentsH5.fetch_array(return_mapqs=True)` against a file with no `mapq` dataset now
+  raises `ValueError`, matching the existing behaviour for `return_gc` on a file with no
+  `gc` dataset. Any caller that reaches into `h5.data[contig]["mapq"]` directly must guard
+  on the new `has_mapq`.
+- `FragmentsH5.fetch`'s `return_mapqs` default changed from `True` to `None`, meaning
+  "follow `has_mapq`" — the same convention `return_methyl` and
+  `return_fragment_end_clipped` already use. An explicit `return_mapqs=True` still raises
+  on a file that has no MAPQ.
+
+**Added:**
+- `FragmentsH5.has_mapq`, a presence check over the per-contig groups, alongside
+  `has_methyl` / `has_strand` / `has_gc` / `has_fragment_end_clipped`.
+- `build_fragments_h5(read_mapq=True)`, forced to `False` with a warning for TSV/BED input
+  with fewer than 8 columns. BAM input always carries MAPQ, so the default stands there.
+
+**Unchanged:**
+- Files built before 3.0.0 all contain the dataset, so `has_mapq` is `True` for every one of
+  them and every existing reader keeps working against them.
+- Output for input that DOES carry MAPQ is byte-identical.
 
 ### v2.16.0 (2026-10-08)
 

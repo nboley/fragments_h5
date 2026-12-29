@@ -141,6 +141,7 @@ def test_sub_build_args_not_subscriptable():
         read_gc=False,
         read_strand=True,
         read_methyl=False,
+        read_mapq=True,
         set_mapq_255_to_none=False,
         include_duplicates=False,
         store_fragment_end_clipped=True,
