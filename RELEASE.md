@@ -48,10 +48,49 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
 - `build_fragments_h5(read_mapq=True)`, forced to `False` with a warning for TSV/BED input
   with fewer than 8 columns. BAM input always carries MAPQ, so the default stands there.
 
+**Fixed:**
+- `FragmentsH5.fetch(return_mapqs=False)` raised `KeyError` (it read `supp_data["mapq"]`
+  unconditionally). It now yields `mapq1 = mapq2 = None`.
+
+**Internal:**
+- `SubBuildArgs` has a new required field, `read_mapq`. Code that constructs it directly
+  (only `tests/test_worker_args.py` in this repo) must pass it.
+
+**Known limitation — the bug this release fixes is still live in every pre-3.0.0 file:**
+- Every file built before 3.0.0 has a `mapq` dataset, so `has_mapq` is `True` for all of
+  them, including TSV/BED builds with fewer than 8 columns whose `mapq` is 255 sentinels
+  only. A consumer that guards a `min_mapq` filter with `has_mapq` still gets zero
+  fragments from such a file, because every value reads back as -1.
+- Detect it: `FragmentsH5(path).source_format == "TSV"` and every `mapq` value is 255
+  (`fetch_array(..., return_mapqs=True)` returns all -1). A real file with MAPQ has values
+  other than 255. BAM-built files are not affected.
+  ```python
+  import h5py, numpy
+  with h5py.File(path) as f:
+      sentinel_only = all(
+          (f["data"][c]["mapq"][()] == 255).all()
+          for c in f["data"] if "mapq" in f["data"][c]
+      )
+  ```
+- Remedy: rebuild the file with 3.0.0 from its TSV/BED. The rebuilt file has no `mapq`
+  dataset and reports `has_mapq == False`.
+
+**Known callers that raise on a 3.0.0 file without `mapq`** (found by grep, 2026-12-29;
+they raise `ValueError`/`KeyError`, none returns a wrong answer silently):
+- fragmentomics_tools: `fragment_array.py` (`min_mapq` path),
+  `scripts/band_model/count_region_fragments.py`
+- biomarker: `flgc/dup_counting.py` (`need_mapq`),
+  `transcription_factor_binding/analysis/benchmark_filtered_fl_depth.py` (direct `['mapq']`)
+- biomarker-projects: `me11.py` (2 copies), `methyl_qc.template.ipynb` (2),
+  `CTCF_DHS_vs_chipseq.ipynb`, `xeno_cardiac/scripts/liftover_porcine_fragments.py`
+  (direct `['mapq']`), `deprecated/score_prototype_sites.py`
+
 **Unchanged:**
-- Files built before 3.0.0 all contain the dataset, so `has_mapq` is `True` for every one of
-  them and every existing reader keeps working against them.
-- Output for input that DOES carry MAPQ is byte-identical.
+- Readers of pre-3.0.0 files keep working: the dataset is present (see the limitation above).
+- For BAM input, every dataset is identical to a 2.16.0 build: same object set, same dtype,
+  shape and values (`tests/data/small.chr6.bam`, compared per dataset on AWS Batch). The
+  files are not byte-identical: the `_build_code_revision` attribute records the building
+  revision, so it differs by design. 8-column TSV input was compared the same way.
 
 ### v2.16.0 (2026-10-08)
 

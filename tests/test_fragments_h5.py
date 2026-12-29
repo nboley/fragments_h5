@@ -352,7 +352,7 @@ def test_pickle_support(small_h5_path):
 
 
 def _reference_has_flags(h5_path):
-    """Recompute the four structural flags straight from raw h5py.
+    """Recompute the five structural flags straight from raw h5py.
 
     Deliberately a transcription of the pre-cache `any(...)` expressions rather than a
     call into FragmentsH5, so that these tests cannot pass by agreeing with the code
@@ -369,6 +369,7 @@ def _reference_has_flags(h5_path):
                 for c in data.keys()
             ),
             "has_gc": any("gc" in data[c] for c in data.keys()),
+            "has_mapq": any("mapq" in data[c] for c in data.keys()),
             "has_fragment_end_clipped": any(
                 "fragment_end_clipped" in data[c] for c in data.keys()
             ),
@@ -380,6 +381,7 @@ def _actual_has_flags(fh5):
         "has_methyl": fh5.has_methyl,
         "has_strand": fh5.has_strand,
         "has_gc": fh5.has_gc,
+        "has_mapq": fh5.has_mapq,
         "has_fragment_end_clipped": fh5.has_fragment_end_clipped,
     }
 
@@ -437,11 +439,13 @@ def non_uniform_h5_path(many_contig_h5_path):
             # -> still any() True, but all() False
             if "strand" in f["data"][second]:
                 del f["data"][second]["strand"]
+            # mapq likewise exists on every contig of a BAM build; remove it from one
+            del f["data"][second]["mapq"]
         yield ofname
 
 
 def test_has_properties_use_any_not_all_semantics(non_uniform_h5_path):
-    """On a non-uniform file all four must report True, i.e. any() not all().
+    """On a non-uniform file all five must report True, i.e. any() not all().
 
     This is the assertion that kills an `any()` -> `all()` mutant, which otherwise survives
     the entire suite because every builder-produced fixture is uniform.
@@ -458,10 +462,12 @@ def test_has_properties_use_any_not_all_semantics(non_uniform_h5_path):
         n = len(contigs)
         with_gc = sum("gc" in f["data"][c] for c in contigs)
         with_strand = sum("strand" in f["data"][c] for c in contigs)
+        with_mapq = sum("mapq" in f["data"][c] for c in contigs)
 
     # the fixture is only meaningful if it is genuinely non-uniform
     assert 0 < with_gc < n, f"gc on {with_gc}/{n} contigs; fixture is not non-uniform"
     assert 0 < with_strand < n, f"strand on {with_strand}/{n} contigs; not non-uniform"
+    assert 0 < with_mapq < n, f"mapq on {with_mapq}/{n} contigs; not non-uniform"
 
     fh5 = FragmentsH5(non_uniform_h5_path)
     try:
@@ -469,6 +475,7 @@ def test_has_properties_use_any_not_all_semantics(non_uniform_h5_path):
             "has_methyl": True,
             "has_strand": True,
             "has_gc": True,
+            "has_mapq": True,
             "has_fragment_end_clipped": True,
         }
     finally:
@@ -525,6 +532,19 @@ def methyl_h5_path():
             bam, ofname, num_processes=1, read_strand=True, read_methyl=True,
             store_fragment_end_clipped=False,
         )
+        yield ofname
+
+
+@pytest.fixture(scope="module")
+def no_mapq_h5_path(bam_path):
+    """A build with read_mapq=False, so `mapq` is absent -> has_mapq is False.
+
+    Every other builder fixture comes from BAM input and so carries mapq; without this
+    an `any(True for ...)` mutant of has_mapq survives the suite.
+    """
+    with tempfile.TemporaryDirectory() as dirname:
+        ofname = os.path.join(dirname, "no_mapq.frag.h5")
+        build_fragments_h5(bam_path, ofname, read_mapq=False)
         yield ofname
 
 
@@ -629,6 +649,7 @@ def many_contig_h5_path():
         "methyl_h5_path",
         "no_strand_h5_path",
         "two_bit_strand_h5_path",
+        "no_mapq_h5_path",
     ],
 )
 def test_has_properties_match_independent_reference(request, fixture_name):
@@ -685,6 +706,12 @@ def test_has_strand_differs_between_fixtures(
     assert _reference_has_flags(small_h5_path)["has_strand"] is True
     assert _reference_has_flags(no_strand_h5_path)["has_strand"] is False
     assert _reference_has_flags(two_bit_strand_h5_path)["has_strand"] is False
+
+
+def test_has_mapq_differs_between_fixtures(small_h5_path, no_mapq_h5_path):
+    """Pin that some fixture has has_mapq False, else an always-True mutant survives."""
+    assert _reference_has_flags(small_h5_path)["has_mapq"] is True
+    assert _reference_has_flags(no_mapq_h5_path)["has_mapq"] is False
 
 
 def _count_h5py_group_access(monkeypatch):
@@ -745,6 +772,7 @@ def test_has_properties_scan_once(small_h5_path, monkeypatch):
             fh5.has_methyl
             fh5.has_strand
             fh5.has_gc
+            fh5.has_mapq
             fh5.has_fragment_end_clipped
 
         assert all(v == 0 for v in counts.values()), (
@@ -904,7 +932,8 @@ def test_resolved_has_properties_outlive_close(small_h5_path):
 
 
 @pytest.mark.parametrize(
-    "prop_name", ["has_methyl", "has_strand", "has_gc", "has_fragment_end_clipped"]
+    "prop_name",
+    ["has_methyl", "has_strand", "has_gc", "has_mapq", "has_fragment_end_clipped"],
 )
 def test_unresolved_has_property_after_close_still_raises(small_h5_path, prop_name):
     """A never-computed answer still raises on a dead handle, as it always did.
@@ -915,7 +944,7 @@ def test_unresolved_has_property_after_close_still_raises(small_h5_path, prop_na
 
     This also happens to be the assertion that kills a naive `return False` mutant --
     such a mutant never touches the file, so it answers on a dead handle instead of
-    raising. Parametrized over all four so that holds for each of them.
+    raising. Parametrized over all five so that holds for each of them.
     """
     fh5 = FragmentsH5(small_h5_path)
     fh5.close()

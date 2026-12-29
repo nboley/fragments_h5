@@ -110,6 +110,22 @@ class TestDatasetPresence:
                 assert fh5.has_mapq is False
                 assert "mapq" not in fh5.data["chr6"]
 
+    def test_read_mapq_false_is_honoured_for_8_column_tsv(
+        self, tsv_8col, fasta_file_path, caplog
+    ):
+        """An explicit read_mapq=False drops the dataset, and the log does not claim
+        that MAPQ is being parsed."""
+        import logging
+
+        caplog.set_level(logging.INFO)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = _build(tsv_8col, fasta_file_path, tmpdir, read_mapq=False)
+            with FragmentsH5(output) as fh5:
+                assert fh5.has_mapq is False
+                assert "mapq" not in fh5.data["chr6"]
+        assert "parsing MAPQ" not in caplog.text
+        assert "read_mapq=False; not storing MAPQ" in caplog.text
+
     def test_a_warning_names_the_column_count(self, tsv_6col, fasta_file_path, caplog):
         with tempfile.TemporaryDirectory() as tmpdir:
             _build(tsv_6col, fasta_file_path, tmpdir)
@@ -133,16 +149,55 @@ class TestReadersAgainstAFileWithoutMapq:
                 assert len(starts) == 3
                 assert "mapq" not in supp
 
-    def test_fetch_follows_has_mapq_by_default(self, tsv_6col, fasta_file_path):
+    def test_fetch_follows_has_mapq_by_default(
+        self, tsv_6col, tsv_8col, fasta_file_path
+    ):
         """`fetch`'s default is None -- follow has_mapq -- as return_methyl and
-        return_fragment_end_clipped already do. Each Fragment reports no MAPQ
-        rather than the 255 sentinel decoded as a score."""
+        return_fragment_end_clipped already do.
+
+        Both halves are needed. The positive half (8 columns, real MAPQ by default)
+        is what fails if the None -> has_mapq lookup is removed: a bare None is
+        falsy, so fetch would silently drop MAPQ from every file. The negative half
+        pins that a file without mapq yields None rather than raising, which an
+        unconditional `return_mapqs = True` default would do.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = _build(tsv_8col, fasta_file_path, tmpdir)
+            with FragmentsH5(output) as fh5:
+                assert fh5.has_mapq is True
+                frags = list(fh5.fetch("chr6"))
+                assert [(f.mapq1, f.mapq2) for f in frags] == [(30, 40), (60, 0)]
+
         with tempfile.TemporaryDirectory() as tmpdir:
             output = _build(tsv_6col, fasta_file_path, tmpdir)
             with FragmentsH5(output) as fh5:
+                assert fh5.has_mapq is False
                 frags = list(fh5.fetch("chr6"))
                 assert len(frags) == 3
                 assert all(f.mapq1 is None and f.mapq2 is None for f in frags)
+
+    def test_fetch_without_mapqs_works(self, tsv_6col, fasta_file_path):
+        """Before 3.0.0, fetch(return_mapqs=False) raised KeyError on supp_data["mapq"]."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = _build(tsv_6col, fasta_file_path, tmpdir)
+            with FragmentsH5(output) as fh5:
+                frags = list(fh5.fetch("chr6", return_mapqs=False))
+                assert len(frags) == 3
+                assert all(f.mapq1 is None for f in frags)
+
+    def test_fetch_array_empty_region_returns_empty_mapq(
+        self, tsv_6col, fasta_file_path
+    ):
+        """The documented asymmetry, shared with return_gc: an empty region returns
+        an empty mapq array, while a populated one raises (tested above)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = _build(tsv_6col, fasta_file_path, tmpdir)
+            with FragmentsH5(output) as fh5:
+                starts, _, supp = fh5.fetch_array(
+                    "chr6", 0, 1000, return_mapqs=True
+                )
+                assert len(starts) == 0
+                assert supp["mapq"].shape == (0, 2)
 
     def test_fetch_still_refuses_an_explicit_request(self, tsv_6col, fasta_file_path):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -150,3 +205,33 @@ class TestReadersAgainstAFileWithoutMapq:
             with FragmentsH5(output) as fh5:
                 with pytest.raises(ValueError, match="does not contain mapq info"):
                     list(fh5.fetch("chr6", return_mapqs=True))
+
+
+class TestPre300SentinelFile:
+    """Every file built before 3.0.0 has a `mapq` dataset, and a TSV-built one is
+    all 255 sentinels. 3.0.0 still reads such a file; pin how."""
+
+    def test_sentinel_only_dataset_reads_back_as_unknown(
+        self, tsv_6col, fasta_file_path
+    ):
+        import h5py
+        import numpy
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = _build(tsv_6col, fasta_file_path, tmpdir)
+            # Forge the pre-3.0.0 layout: the builder no longer writes this.
+            with h5py.File(output, "r+") as f:
+                grp = f["data"]["chr6"]
+                n = grp["starts"].shape[0]
+                grp.create_dataset(
+                    "mapq", data=numpy.full((n, 2), 255, dtype="uint8"), dtype="uint8"
+                )
+            with FragmentsH5(output) as fh5:
+                # Present, so True -- even though no value is real. This is the
+                # known limitation recorded in RELEASE.md.
+                assert fh5.has_mapq is True
+                _, _, supp = fh5.fetch_array("chr6", return_mapqs=True)
+                assert supp["mapq"].shape == (3, 2)
+                assert (supp["mapq"] == -1).all()
+                frags = list(fh5.fetch("chr6"))
+                assert all(f.mapq1 is None and f.mapq2 is None for f in frags)

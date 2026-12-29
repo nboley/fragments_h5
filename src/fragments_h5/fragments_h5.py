@@ -459,6 +459,12 @@ class FragmentsH5:
 
     @cached_property
     def has_mapq(self):
+        """True if any contig carries a `mapq` dataset (any(), like the other has_*).
+
+        False for a 3.0.0+ build from input without MAPQ (TSV/BED < 8 columns, or
+        read_mapq=False). Then fetch() yields mapq1 = mapq2 = None by default, and
+        fetch_array(return_mapqs=True) raises ValueError.
+        """
         # Before 3.0.0 the mapq dataset was written unconditionally, filled with
         # the 255 "unknown" sentinel even for input that carries no MAPQ at all
         # (TSV/BED with fewer than 8 columns). Such a file reports True here, so
@@ -500,7 +506,11 @@ class FragmentsH5:
             region_start (int, optional) : start of region to fetch fragments from (defaults to whole contig)
             region_stop (int, optional): stop of region to fetch fragments from (defaults to whole contig)
             max_frag_len (int, optional): max length of fragments to fetch (defaults to no filtering)
-            return_mapqs (bool, optional): return fragments' mapq scores (defaults to False)
+            return_mapqs (bool, optional): return fragments' mapq scores (defaults to False). Raises
+                                           ValueError if the file has no mapq dataset (see has_mapq)
+                                           and the region contains fragments; an empty region or a
+                                           contig absent from the file returns an empty array instead.
+                                           return_gc behaves the same way.
             return_gc (bool, optional): return fragments' gc content (defaults to False)
             return_strand (bool, optional): return fragments' strand (defaults to False)
             return_methyl (bool, optional): return fragments' cpg and converted cpg counts (defaults to False)
@@ -740,6 +750,10 @@ class FragmentsH5:
 
         Note: max_frag_len is set to 65000 by default. Decreasing that value can lead to
         a significant performance improvement.
+
+        return_mapqs defaults to None, which means follow has_mapq: a file without a mapq
+        dataset yields mapq1 = mapq2 = None. An explicit True on such a file raises
+        ValueError.
 
         .. warning:: this is MUCH slower than using .fetch_array()
         """
@@ -1114,7 +1128,13 @@ def build_fragments_h5(
     By the SAM spec mapq 255 is to be reserved for unknown MAPQs, but not all of
     aligners follow this so we raise an error by default when we encounter a MAPQ of
     255. This setting overrides that.
-    
+
+    read_mapq:
+    Write the per-fragment `mapq` dataset (default True). Since 3.0.0 it is forced
+    to False for TSV/BED input with fewer than 8 columns, which carries no MAPQ;
+    such a file has no `mapq` dataset and reports has_mapq == False. Passing False
+    for BAM or 8-column input drops the dataset on purpose.
+
     Note on multiprocessing:
         This function uses multiprocessing.Pool to parallelize fragment extraction.
         To avoid fork-safety issues with HDF5 and pysam, the output HDF5 file is 
@@ -1182,7 +1202,13 @@ def build_fragments_h5(
             read_strand = False
 
         if num_columns >= 8:
-            logger.info(f"TSV/BED file has {num_columns} columns; parsing MAPQ from columns 7-8")
+            if read_mapq:
+                logger.info(f"TSV/BED file has {num_columns} columns; parsing MAPQ from columns 7-8")
+            else:
+                logger.info(
+                    f"TSV/BED file has {num_columns} columns, but read_mapq=False; "
+                    "not storing MAPQ"
+                )
         else:
             # The input carries no MAPQ at all: tsv_to_fragments records mapq1=None
             # for every fragment. Before 3.0.0 that was still written out as a full

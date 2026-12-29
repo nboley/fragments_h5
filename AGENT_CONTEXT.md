@@ -1,7 +1,7 @@
 # fragments-h5 Agent Context Document
 
 **Last Updated:** 2026-10-08
-**Version:** 2.16.0
+**Version:** 3.0.0
 **Project Location:** `/home/nathanboley/src/fragments_h5`  
 **Repository:** https://github.com/nboley/fragments_h5
 
@@ -31,7 +31,7 @@
 
 ### 1.2 Current Status
 
-- **Version:** 2.16.0
+- **Version:** 3.0.0
 - **License:** GPL-3.0-or-later
 - **Python Support:** 3.10+
 - **Build System:** pip (setuptools + Cython), Docker
@@ -137,6 +137,7 @@ class SubBuildArgs:
     read_gc: bool
     read_strand: bool
     read_methyl: bool
+    read_mapq: bool
     set_mapq_255_to_none: bool
     include_duplicates: bool
     store_fragment_end_clipped: bool
@@ -230,8 +231,9 @@ class FragmentsH5:
                    filter_to_midpoint_frags=False):
         """Returns (starts, stops, supp_data) tuples"""
         
-    def fetch(self, ...):
-        """Iterator over Fragment objects (slow, for inspection)"""
+    def fetch(self, ..., return_mapqs=None, ...):
+        """Iterator over Fragment objects (slow, for inspection).
+        return_mapqs=None follows has_mapq (since 3.0.0)"""
         
     def fetch_counts(self, contig, region_start, region_stop):
         """Count fragments in region"""
@@ -240,14 +242,17 @@ class FragmentsH5:
     #            fragment_length_counts, n_fragments,
     #            build_argv, build_version, build_code_revision, source_format
     # Cached properties (functools.cached_property — computed at most once per handle):
-    #            has_methyl, has_strand, has_gc, has_fragment_end_clipped
+    #            has_methyl, has_strand, has_gc, has_mapq, has_fragment_end_clipped
+    # has_mapq (3.0.0) is a presence check: pre-3.0.0 files always carry a mapq
+    # dataset, all-255 for TSV input without MAPQ columns, and still report True.
 ```
 
 **Build Functions:**
 ```python
 def build_fragments_h5(input_fname, ofname, fasta_filename=None,
                       allowed_contigs=None, set_mapq_255_to_none=False,
-                      read_strand=True, read_methyl=False, single_end=False,
+                      read_strand=True, read_methyl=False, read_mapq=True,
+                      single_end=False,
                       se_max_fragment_length=None, num_processes=None,
                       include_duplicates=False, store_fragment_end_clipped=True,
                       skip_chunking=False, contig_name_map=None, min_mapq=None,
@@ -340,7 +345,7 @@ def one_hot_encode_sequences(sequences: list[str]) -> np.ndarray:
 - Range validation: `--se-max-fragment-length` must be 1–65535; `--min-mapq` must be >= 0
 - For BAM input: `--se-max-fragment-length` required with `--single-end`, rejected without it
 - For TSV/BED input: `--single-end`, `--se-max-fragment-length`, and `--min-mapq` are warned about and neutralized (these flags are BAM-only)
-- For TSV/BED input: 7-column files are rejected (ambiguous single MAPQ column); 8+ column files parse mapq1/mapq2 from columns 7-8; `--set-mapq-255-to-none` is neutralized for files without MAPQ columns
+- For TSV/BED input: 7-column files are rejected (ambiguous single MAPQ column); 8+ column files parse mapq1/mapq2 from columns 7-8; files with fewer than 8 columns force `read_mapq=False` and get no `mapq` dataset (since 3.0.0; before that a 255-filled one); `--set-mapq-255-to-none` is neutralized for files without MAPQ columns
 - Checks BAM index exists (runs `samtools index` if local, fails if remote)
 - Validates FASTA accessibility for S3 URLs (requires `.fai`, `.gzi` for compressed)
 
@@ -596,8 +601,8 @@ both defects. It is `--dry-run` by default and has **not been run against produc
 See `docs/architecture/gc_repair_tool.md` for details and
 `docs/architecture/gc_repair_tool_design.md` for the full design document.
 
-**All four `has_*` properties use `any()` semantics** (`FragmentsH5.has_gc`,
-`has_strand`, `has_methyl`, `has_fragment_end_clipped`): a file with a dataset on some
+**All five `has_*` properties use `any()` semantics** (`FragmentsH5.has_gc`,
+`has_strand`, `has_methyl`, `has_mapq`, `has_fragment_end_clipped`): a file with a dataset on some
 contigs but not others reports `True`, and a consumer iterating all contigs gets a
 `KeyError`. `fetch_array` consults `has_methyl` and `has_fragment_end_clipped` on every
 call (their `return_*` arguments default to `None`, meaning "ask the file"), so this is
@@ -895,8 +900,8 @@ Optimization: read_direct + contiguous arrays
 
 ### 11.2 `has_*` Property Caching (commit `7e13b47`)
 
-The four `has_*` properties (`has_methyl`, `has_strand`, `has_gc`,
-`has_fragment_end_clipped`) are `functools.cached_property`. On first access each walks
+The `has_*` properties (`has_methyl`, `has_strand`, `has_gc`,
+`has_fragment_end_clipped`, and since 3.0.0 `has_mapq`) are `functools.cached_property`. On first access each walks
 contigs via `any(...)` and the result is stored in the instance `__dict__`.
 
 **`any()` short-circuits, so the four do not cost the same.** On a typical production file
