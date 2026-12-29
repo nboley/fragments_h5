@@ -414,8 +414,15 @@ class TestTsvMapqSupport:
                     num_processes=1,
                 )
 
-    def test_6_col_tsv_still_has_no_mapq(self, tsv_fragment_file, fasta_file_path):
-        """Existing 6-column TSV files should still produce None/255 MAPQ (regression)."""
+    def test_6_col_tsv_has_no_mapq_dataset(self, tsv_fragment_file, fasta_file_path):
+        """A 6-column TSV carries no MAPQ, so 3.0.0 writes no mapq dataset.
+
+        Before 3.0.0 this asserted `(supp["mapq"] == -1).all()` -- the dataset
+        was written anyway, full of the 255 "unknown" sentinel, and a reader
+        could not tell that from real MAPQ. The intent of the test is unchanged
+        ("a 6-column TSV has no MAPQ"); only its expression moves to the new
+        contract. See tests/test_optional_mapq.py for the full behaviour.
+        """
         with tempfile.TemporaryDirectory() as tmpdir:
             output = os.path.join(tmpdir, "out.h5")
             build_fragments_h5(
@@ -426,11 +433,9 @@ class TestTsvMapqSupport:
             )
             with FragmentsH5(output) as fh5:
                 assert fh5.n_fragments == 3
-                starts, stops, supp = fh5.fetch_array(
-                    "chr6", return_mapqs=True
-                )
-                # All MAPQs should be -1 (stored as 255 = unknown, returned as -1)
-                assert (supp["mapq"] == -1).all()
+                assert fh5.has_mapq is False
+                with pytest.raises(ValueError, match="does not contain mapq info"):
+                    fh5.fetch_array("chr6", return_mapqs=True)
 
     def test_set_mapq_255_warning_suppressed_for_8col(
         self, tsv_fragment_file_8col, fasta_file_path, caplog
