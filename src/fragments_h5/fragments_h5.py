@@ -1108,7 +1108,6 @@ def build_fragments_h5(
     # file containing information about the cell barcodes
     read_strand=True,
     read_methyl=False,
-    read_mapq=True,
     # treat the bam as single ended reads
     single_end=False,
     se_max_fragment_length=None,
@@ -1119,6 +1118,7 @@ def build_fragments_h5(
     contig_name_map=None,
     min_mapq=None,
     *,
+    read_mapq=True,
     build_argv=None,
 ):
     """Write a fragments h5 from the fragments in input_fname to ofname'
@@ -1133,7 +1133,9 @@ def build_fragments_h5(
     Write the per-fragment `mapq` dataset (default True). Since 3.0.0 it is forced
     to False for TSV/BED input with fewer than 8 columns, which carries no MAPQ;
     such a file has no `mapq` dataset and reports has_mapq == False. Passing False
-    for BAM or 8-column input drops the dataset on purpose.
+    for BAM or 8-column input drops the dataset on purpose. Keyword-only: it is
+    new in 3.0.0, and a positional slot before single_end would silently rebind
+    a caller's 8th positional argument.
 
     Note on multiprocessing:
         This function uses multiprocessing.Pool to parallelize fragment extraction.

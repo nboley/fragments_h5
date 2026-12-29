@@ -150,7 +150,10 @@ Args:
     region_start (int, optional) : inclusive start of region to fetch fragments from (defaults to whole contig)
     region_stop (int, optional): exclusive stop of region to fetch fragments from (defaults to whole contig)
     max_frag_len (int, optional): max length of fragments to fetch (defaults to no filtering)
-    return_mapqs (bool, optional): return fragments' mapq scores (defaults to False)
+    return_mapqs (bool, optional): return fragments' mapq scores (defaults to False). Raises
+                                   ValueError if the file has no mapq dataset (see has_mapq)
+                                   and the region contains fragments; an empty region or a
+                                   contig absent from the file returns an empty array instead.
     return_gc (bool, optional): return fragments' gc content (defaults to False)
     return_strand (bool, optional): return fragments' strand (defaults to False)
     return_methyl (bool, optional): return fragments' cpg and converted cpg counts (defaults to False)

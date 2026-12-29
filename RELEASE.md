@@ -45,8 +45,19 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
 **Added:**
 - `FragmentsH5.has_mapq`, a presence check over the per-contig groups, alongside
   `has_methyl` / `has_strand` / `has_gc` / `has_fragment_end_clipped`.
-- `build_fragments_h5(read_mapq=True)`, forced to `False` with a warning for TSV/BED input
-  with fewer than 8 columns. BAM input always carries MAPQ, so the default stands there.
+- `build_fragments_h5(..., *, read_mapq=True)`, forced to `False` with a warning for TSV/BED
+  input with fewer than 8 columns. BAM input always carries MAPQ, so the default stands there.
+  It is **keyword-only**, and that is part of the 3.0.0 API. A positional slot after
+  `read_methyl` would shift `single_end` to 9th: a 2.x caller that passes `single_end` as the
+  8th positional would set `read_mapq` instead and get a paired-end build of single-end input,
+  with no error. Every positional parameter keeps its 2.16.0 position.
+
+**Behaviour change — mixed-width TSV/BED (malformed input):**
+- The column count comes from the first data line of the first contig only
+  (`scan_tsv_contigs`). If that line has fewer than 8 columns, the whole build runs with
+  `read_mapq=False`. A later contig with 8 columns then loses its MAPQ; 2.16.0 stored it.
+  The warning names the first line's column count. Detection is unchanged: a correct
+  check would scan every contig, and such files are malformed. Make the input uniform.
 
 **Fixed:**
 - `FragmentsH5.fetch(return_mapqs=False)` raised `KeyError` (it read `supp_data["mapq"]`
@@ -61,17 +72,23 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
   them, including TSV/BED builds with fewer than 8 columns whose `mapq` is 255 sentinels
   only. A consumer that guards a `min_mapq` filter with `has_mapq` still gets zero
   fragments from such a file, because every value reads back as -1.
-- Detect it: `FragmentsH5(path).source_format == "TSV"` and every `mapq` value is 255
-  (`fetch_array(..., return_mapqs=True)` returns all -1). A real file with MAPQ has values
-  other than 255. BAM-built files are not affected.
+- Detect it: the file is TSV-built, has a `mapq` dataset, and every value is 255
+  (`fetch_array(..., return_mapqs=True)` returns all -1). A file with real MAPQ has values
+  other than 255. BAM-built files are not affected. The snippet separates three states:
   ```python
-  import h5py, numpy
-  with h5py.File(path) as f:
-      sentinel_only = all(
-          (f["data"][c]["mapq"][()] == 255).all()
-          for c in f["data"] if "mapq" in f["data"][c]
-      )
+  import h5py
+  with h5py.File(path, "r") as f:
+      groups = [f["data"][c] for c in f["data"]]
+      present = [g["mapq"][()] for g in groups if "mapq" in g]
+      if not present:
+          state = "no_mapq"        # 3.0.0 file without MAPQ: fine
+      elif all((m == 255).all() for m in present):
+          state = "sentinel_only"  # affected legacy file: rebuild it
+      else:
+          state = "real_mapq"      # fine
   ```
+  Check for `sentinel_only`, never for "not real": an empty generator under `all()` is
+  `True`, so a test that skips absent datasets flags every correct 3.0.0 file.
 - Remedy: rebuild the file with 3.0.0 from its TSV/BED. The rebuilt file has no `mapq`
   dataset and reports `has_mapq == False`.
 

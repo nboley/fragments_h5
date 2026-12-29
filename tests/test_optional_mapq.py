@@ -235,3 +235,77 @@ class TestPre300SentinelFile:
                 assert (supp["mapq"] == -1).all()
                 frags = list(fh5.fetch("chr6"))
                 assert all(f.mapq1 is None and f.mapq2 is None for f in frags)
+
+
+class TestReadMapqSignature:
+    def test_read_mapq_is_keyword_only_and_single_end_keeps_its_slot(self):
+        """A positional read_mapq before single_end would silently rebind a 2.x
+        caller's 8th positional argument (single_end) to read_mapq."""
+        import inspect
+
+        params = list(inspect.signature(build_fragments_h5).parameters.values())
+        assert params[7].name == "single_end"
+        by_name = {p.name: p for p in params}
+        assert by_name["read_mapq"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def _bam_with_mapq_255(tmpdir, src_bam):
+    """Copy src_bam with every read's MAPQ set to 255 (SAM 'unknown')."""
+    import pysam
+
+    out = os.path.join(tmpdir, "mapq255.bam")
+    with pysam.AlignmentFile(src_bam) as inp, pysam.AlignmentFile(
+        out, "wb", template=inp
+    ) as outp:
+        for read in inp:
+            read.mapping_quality = 255
+            outp.write(read)
+    pysam.index(out)
+    return out
+
+
+class TestBuildPathsWithoutMapq:
+    def test_255_guard_is_skipped_when_read_mapq_false(self, bam_path, fasta_file_path):
+        """The MAPQ-255 assert only applies when MAPQ is stored."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bam255 = _bam_with_mapq_255(tmpdir, bam_path)
+            with pytest.raises(AssertionError, match="MAPQ1 of 255"):
+                _build(bam255, fasta_file_path, tmpdir)
+            output = _build(bam255, fasta_file_path, tmpdir, read_mapq=False)
+            with FragmentsH5(output) as fh5:
+                assert fh5.has_mapq is False
+                assert fh5.n_fragments > 0
+
+    @pytest.mark.timeout(120)
+    def test_pool_and_multi_chunk_merge_without_mapq(self, bam_path, fasta_file_path):
+        """read_mapq=False through the worker Pool, with chr6 cut into 1 Mb chunks
+        (reads span 0.6-170 Mb, so ~170 chunks), matches a single-process build
+        dataset for dataset."""
+        import unittest.mock
+
+        import numpy
+
+        import fragments_h5.fragments_h5 as module
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ref = os.path.join(tmpdir, "ref.h5")
+            build_fragments_h5(
+                bam_path, ref, fasta_filename=fasta_file_path,
+                num_processes=1, read_mapq=False,
+            )
+            chunked = os.path.join(tmpdir, "chunked.h5")
+            with unittest.mock.patch.object(module, "GENOMIC_CHUNK_SIZE", 1_000_000):
+                build_fragments_h5(
+                    bam_path, chunked, fasta_filename=fasta_file_path,
+                    num_processes=2, read_mapq=False,
+                )
+            with FragmentsH5(ref) as a, FragmentsH5(chunked) as b:
+                assert a.has_mapq is False and b.has_mapq is False
+                assert a.n_fragments == b.n_fragments > 0
+                assert set(a._f["data"]) == set(b._f["data"])
+                for contig in a._f["data"]:
+                    ga, gb = a._f["data"][contig], b._f["data"][contig]
+                    assert set(ga) == set(gb)
+                    assert "mapq" not in gb
+                    for name in ga:
+                        numpy.testing.assert_array_equal(ga[name][()], gb[name][()])
