@@ -37,18 +37,42 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
   migrate-fragments-h5-mapq a.h5 b.h5 --apply --output-dir migrated/
   ```
 - Behaviour of the tool:
+  - **It copies; it does not delete in place.** The owner's ruling was to delete the
+    all-255 dataset. The tool writes a new file without it and never modifies the
+    source, for two reasons: an in-place `del` does not reclaim the dataset's space in
+    an HDF5 file, and an interrupted in-place edit could damage the only copy. The cost
+    is temporary double disk use and a manual replace step (see the S3 loop below).
   - The input is opened read-only and never modified. The output has the same basename
-    in `--output-dir`, which must not be an input's directory. An existing output is an
-    error, never overwritten.
-  - The copy is built in a hidden `.partial` temp file beside the output, verified
-    (root attrs, every object and attr, every dataset value, no `mapq` left), fsynced and
-    then hard-linked into place. An interrupted or failed run leaves no output and no
-    temp file.
-  - The copy carries a `_repair_history` entry: tool, version, argv, timestamp, the
-    removed dataset paths, and the source path and SHA-256.
+    in `--output-dir`, which must be local and must not be an input's directory. Two
+    inputs with one basename are refused. An existing output is an error, never
+    overwritten.
+  - The copy is built in a hidden `.<basename>.<random>.partial` temp file beside the
+    output, verified (root attrs, every object and attr, every dataset value, no `mapq`
+    left), fsynced, hard-linked into place, and the directory is fsynced. No file
+    appears at the output path unless it passed verification. A failed check, an
+    exception, Ctrl-C or SIGTERM removes the temp file. **SIGKILL cannot be caught and
+    leaves the `.partial` file** (Batch Spot reclaim sends SIGTERM, then SIGKILL after a
+    grace period). The next run over that directory reports such files in a
+    `stale_partials` field and a warning, and does not delete them; remove them by hand.
+  - The copy carries a `_repair_history` entry: tool, version, code revision, argv,
+    timestamp, the removed dataset paths, and the source path and SHA-256. `version` is
+    read from installed package metadata, so a stale editable install records a wrong
+    one (`biomarker_env` reports 2.11.0); `code_revision` is resolved like
+    `_build_code_revision` (git describe first). Refresh the install before migrating.
   - A re-run on a migrated file reports `skipped_no_mapq` and writes nothing.
-  - S3 inputs are refused; download first. To replace the original, move the copy over
-    it yourself after checking it.
+  - A `real_mapq` file whose other contigs are all 255 is skipped; the report names
+    those contigs in `sentinel_only_contigs`.
+  - A file that is not a fragments H5 (no `data` group) is reported as an error, and
+    the rest of the batch still runs. The exit code is 1 if any file errored.
+  - **Run `repair-fragments-h5-gc` first on files built from unreleased `main` between
+    `caddb89` (2025-11-19) and `778f4d1` (2025-12-17).** Those carry a phantom trailing
+    row with `mapq=[0,0]`, so a sentinel-only file reads as `real_mapq`. The tool
+    refuses such a file with an error that says so, rather than skipping it. No tagged
+    release carries the row (`docs/architecture/gc_repair_tool_design.md` §2.2.1).
+  - S3 inputs and S3 `--output-dir` are refused. For files on S3, per file: download,
+    run the dry run, `--apply` into a local directory, check the copy, then upload it
+    over the original key. The tool does not do the upload, because that replaces the
+    only original.
 
 ### v3.0.0 (2026-12-28)
 
@@ -92,15 +116,24 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
 - `SubBuildArgs` has a new required field, `read_mapq`. Code that constructs it directly
   (only `tests/test_worker_args.py` in this repo) must pass it.
 
-**Known limitation — the bug this release fixes is still live in every pre-3.0.0 file:**
+**Known limitation — the bug this release fixes is still live in pre-3.0.0 files:**
 - Every file built before 3.0.0 has a `mapq` dataset, so `has_mapq` is `True` for all of
-  them, including every TSV/BED build, whose `mapq` is 255 sentinels only. Before 3.0.0
-  the TSV reader never read MAPQ columns, so an 8-column TSV built with 2.13.3 is also
-  sentinel-only (measured: `em_evidence/single-end-mapq/migration/legacy_probe.log`). A consumer that guards a `min_mapq` filter with `has_mapq` still gets zero
-  fragments from such a file, because every value reads back as -1.
+  them. These hold only 255 sentinels (`sentinel_only`):
+  - TSV/BED builds with fewer than 8 columns, at every pre-3.0.0 version;
+  - **8-column TSV/BED builds with 2.13.3 or earlier.** The MAPQ parsing commit is not
+    in their history, and a real v2.13.3 build of an 8-column TSV is sentinel-only
+    (`em_evidence/single-end-mapq/migration/legacy_probe.log`). The 3.0.0 notes first
+    said "fewer than 8 columns" only, which is too narrow.
+
+  These carry real MAPQ and are not affected: 8-column TSV/BED builds with 2.14.0 to
+  2.16.0 (MAPQ parsing arrived in `0fc8ca9`, merged as `0b2178d`, the v2.14.0 tag;
+  measured with a v2.16.0 build), and BAM builds. A consumer that guards a `min_mapq`
+  filter with `has_mapq` still gets zero fragments from a `sentinel_only` file, because
+  every value reads back as -1.
 - Detect it: the file is TSV-built, has a `mapq` dataset, and every value is 255
   (`fetch_array(..., return_mapqs=True)` returns all -1). A file with real MAPQ has values
-  other than 255. BAM-built files are not affected. The snippet separates three states:
+  other than 255. `fragments_h5.repair.classify_mapq` (unreleased) does the same check in
+  blocks, without loading a whole dataset. The snippet separates three states:
   ```python
   import h5py
   with h5py.File(path, "r") as f:
@@ -109,7 +142,7 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
       if not present:
           state = "no_mapq"        # 3.0.0 file without MAPQ: fine
       elif all((m == 255).all() for m in present):
-          state = "sentinel_only"  # affected legacy file: rebuild it
+          state = "sentinel_only"  # affected legacy file: migrate or rebuild
       else:
           state = "real_mapq"      # fine
   ```
@@ -117,8 +150,12 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
   `True`, so a test that skips absent datasets flags every correct 3.0.0 file.
 - Remedy: `migrate-fragments-h5-mapq` (unreleased, see above). It writes a copy of the
   file without its sentinel-only `mapq` datasets, so the copy reports
-  `has_mapq == False`. An all-255 dataset carries no information, so nothing is lost and
-  no rebuild from TSV/BED is needed. Rebuilding with 3.0.0 still gives the same result.
+  `has_mapq == False`. The all-255 dataset carries no information, so the h5 file loses
+  nothing. **Migrating and rebuilding are not equivalent for every file**: for an
+  8-column TSV/BED source built with 2.13.3 or earlier, the source still holds real
+  MAPQ, and a rebuild with 3.0.0 recovers it (`real_mapq`, measured) where the
+  migration gives `no_mapq`. When that source TSV still exists, rebuild it. For sources
+  with fewer than 8 columns the two remedies give the same `has_mapq == False` result.
 
 **Known callers that raise on a 3.0.0 file without `mapq`** (found by grep, 2026-12-29;
 they raise `ValueError`/`KeyError`, none returns a wrong answer silently):

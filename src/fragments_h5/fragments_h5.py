@@ -466,9 +466,11 @@ class FragmentsH5:
         fetch_array(return_mapqs=True) raises ValueError.
         """
         # Before 3.0.0 the mapq dataset was written unconditionally, filled with
-        # the 255 "unknown" sentinel even for input that carries no MAPQ at all
-        # (TSV/BED with fewer than 8 columns). Such a file reports True here, so
-        # this answers "is the dataset present", not "are the values real".
+        # the 255 "unknown" sentinel when the build read no MAPQ: TSV/BED with
+        # fewer than 8 columns, and 8-column TSV/BED built with 2.13.3 or earlier.
+        # Such a file reports True here, so this answers "is the dataset present",
+        # not "are the values real". repair.classify_mapq answers the second
+        # question; migrate-fragments-h5-mapq removes such a dataset.
         return any(
             "mapq" in self.data[contig] for contig in self.data.keys()
         )

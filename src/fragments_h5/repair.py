@@ -17,6 +17,7 @@ import importlib.metadata
 import json
 import logging
 import os
+import signal
 import struct
 import sys
 import tempfile
@@ -1447,7 +1448,48 @@ def main(argv=None):
 
 MAPQ_SENTINEL = 255
 MAPQ_STATES = ("no_mapq", "sentinel_only", "real_mapq")
-_MAPQ_SCAN_ROWS = 1 << 20
+# Rows read per block when scanning mapq and when verifying every dataset of a copy.
+_SCAN_ROWS = 1 << 20
+
+
+def _mapq_contig_states(h5_file):
+    """Return {contig: "sentinel_only" | "real_mapq"} for contigs with a mapq dataset.
+
+    Raises RepairAbort when the file has no `data` group (not a fragments H5), or
+    when a contig's only non-255 mapq row is its last one and that row is the
+    phantom padding row (`detect_padding_row`, builds from caddb89 2025-11-19 to
+    778f4d1 2025-12-17, mapq=[0,0]). Without that check such a sentinel-only file
+    would classify real_mapq and be skipped silently. Run repair-fragments-h5-gc
+    first: it truncates the row, and the file then classifies sentinel_only.
+    """
+    data = h5_file.get("data")
+    if not isinstance(data, h5py.Group):
+        raise RepairAbort("not a fragments H5 file: no 'data' group")
+    states = {}
+    for contig in data:
+        grp = data[contig]
+        if not isinstance(grp, h5py.Group) or "mapq" not in grp:
+            continue
+        ds = grp["mapq"]
+        n = ds.shape[0]
+        states[contig] = "sentinel_only"
+        for lo in range(0, n, _SCAN_ROWS):
+            block = ds[lo:lo + _SCAN_ROWS]
+            bad = (block != MAPQ_SENTINEL).reshape(len(block), -1).any(axis=1)
+            if not bad.any():
+                continue
+            # Earlier blocks were all 255, so this is the first non-255 row.
+            rows = numpy.flatnonzero(bad) + lo
+            if (rows.tolist() == [n - 1]
+                    and detect_padding_row(h5_file, contig) == "truncate"):
+                raise RepairAbort(
+                    f"contig {contig}: mapq is all 255 except a phantom padding row "
+                    f"(mapq={ds[n - 1].tolist()}); run repair-fragments-h5-gc first, "
+                    "then migrate"
+                )
+            states[contig] = "real_mapq"
+            break
+    return states
 
 
 def classify_mapq(h5_file):
@@ -1460,20 +1502,28 @@ def classify_mapq(h5_file):
     "Present" is decided first, so an empty set of datasets is never sentinel_only.
     A file whose present datasets are all zero-length is sentinel_only: it carries
     no values either way.
+
+    Raises RepairAbort for a file with no `data` group, and for a sentinel-only
+    file that still carries the phantom padding row (see _mapq_contig_states).
     """
-    data = h5_file["data"]
-    present = [data[c]["mapq"] for c in data if "mapq" in data[c]]
-    if not present:
+    states = _mapq_contig_states(h5_file)
+    if not states:
         return "no_mapq"
-    for ds in present:
-        for lo in range(0, ds.shape[0], _MAPQ_SCAN_ROWS):
-            if (ds[lo:lo + _MAPQ_SCAN_ROWS] != MAPQ_SENTINEL).any():
-                return "real_mapq"
+    if "real_mapq" in states.values():
+        return "real_mapq"
     return "sentinel_only"
 
 
 def build_mapq_migration_entry(source_path, source_sha256, removed, argv):
-    """Build one _repair_history JSON element for the mapq migration."""
+    """Build one _repair_history JSON element for the mapq migration.
+
+    `version` comes from installed package metadata, which is stale in an editable
+    install that was never refreshed (biomarker_env reports 2.11.0). `code_revision`
+    is resolved the way builds record `_build_code_revision` (git describe first),
+    so the entry still names the code that ran.
+    """
+    from fragments_h5.fragments_h5 import _resolve_build_code_revision
+
     try:
         version = importlib.metadata.version("fragments-h5")
     except importlib.metadata.PackageNotFoundError:
@@ -1481,6 +1531,7 @@ def build_mapq_migration_entry(source_path, source_sha256, removed, argv):
     return {
         "tool": "migrate-fragments-h5-mapq",
         "version": version,
+        "code_revision": _resolve_build_code_revision(),
         "argv": argv,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "reason": (
@@ -1556,39 +1607,62 @@ def _verify_migrated_copy(src, dst, removed):
                 if not numpy.array_equal(s[()], d[()]):
                     raise RepairAbort(f"{path} differs after copy")
                 continue
-            for lo in range(0, s.shape[0], _MAPQ_SCAN_ROWS):
-                sl = slice(lo, lo + _MAPQ_SCAN_ROWS)
+            for lo in range(0, s.shape[0], _SCAN_ROWS):
+                sl = slice(lo, lo + _SCAN_ROWS)
                 if not numpy.array_equal(s[sl], d[sl]):
                     raise RepairAbort(f"{path} differs after copy")
     if classify_mapq(dst) != "no_mapq":
         raise RepairAbort("migrated copy still carries a mapq dataset")
 
 
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def migrate_mapq_file(input_path, output_path, apply=False, argv=None):
     """Migrate one file. Returns a report dict; never modifies input_path.
 
     Statuses: skipped_no_mapq / skipped_real_mapq (nothing written, so a re-run on
-    a migrated file is a no-op), dry_run_would_migrate, migrated.
+    a migrated file is a no-op), dry_run_would_migrate, migrated. A real_mapq report
+    lists any all-255 contigs in `sentinel_only_contigs`; such a file is skipped.
 
     With apply=True the copy is built in a hidden temp file beside output_path,
     verified, fsynced, then hard-linked into place, which fails if output_path
-    already exists. An interrupted run leaves no file at output_path, and the
-    temp file is removed on any exception.
+    already exists. No file ever appears at output_path unless it passed
+    verification. The temp file is removed on any Python exception (including
+    KeyboardInterrupt, and SIGTERM once migrate_mapq_main has turned it into
+    SystemExit); SIGKILL, or SIGTERM in a caller that installs no handler, leaves
+    the hidden `.<basename>.*.partial` behind.
     """
     if input_path.startswith("s3://"):
         raise RepairAbort("S3 inputs are not supported; download the file first")
     with h5py.File(input_path, "r") as src:
-        state = classify_mapq(src)
+        contig_states = _mapq_contig_states(src)
         data = src["data"]
-        contigs = [c for c in data if "mapq" in data[c]]
-        mapq_bytes = sum(data[c]["mapq"].id.get_storage_size() for c in contigs)
+        mapq_bytes = sum(
+            data[c]["mapq"].id.get_storage_size() for c in contig_states
+        )
+    if not contig_states:
+        state = "no_mapq"
+    elif "real_mapq" in contig_states.values():
+        state = "real_mapq"
+    else:
+        state = "sentinel_only"
     report = {
         "input": input_path,
         "output": output_path,
         "state": state,
-        "mapq_contigs": len(contigs),
+        "mapq_contigs": len(contig_states),
         "mapq_storage_bytes": int(mapq_bytes),
     }
+    if state == "real_mapq":
+        report["sentinel_only_contigs"] = sorted(
+            c for c, s in contig_states.items() if s == "sentinel_only"
+        )
     if state != "sentinel_only":
         report["status"] = f"skipped_{state}"
         return report
@@ -1615,6 +1689,10 @@ def migrate_mapq_file(input_path, output_path, apply=False, argv=None):
     try:
         source_sha256 = compute_file_sha256(input_path)
         with h5py.File(input_path, "r") as src, h5py.File(tmp_path, "w") as dst:
+            # Classify again on the handle that copies, after the hash: the first
+            # classification was under another open, and the copy drops every mapq.
+            if classify_mapq(src) != "sentinel_only":
+                raise RepairAbort("input changed while it was being migrated")
             removed = _copy_without_mapq(src, dst)
             _verify_migrated_copy(src, dst, removed)
             write_repair_history(dst, build_mapq_migration_entry(
@@ -1626,6 +1704,7 @@ def migrate_mapq_file(input_path, output_path, apply=False, argv=None):
         with open(tmp_path, "rb") as f:
             os.fsync(f.fileno())
         os.link(tmp_path, output_path)
+        _fsync_dir(out_dir)
     finally:
         os.unlink(tmp_path)
     report["status"] = "migrated"
@@ -1648,7 +1727,7 @@ def parse_migrate_mapq_args(argv=None):
     parser.add_argument("inputs", nargs="+", help="Local fragments H5 files.")
     parser.add_argument(
         "--output-dir",
-        help="Directory for migrated copies (same basename as each input). "
+        help="Local directory for migrated copies (same basename as each input). "
              "Required with --apply; must not be the directory of any input.",
     )
     parser.add_argument(
@@ -1658,6 +1737,8 @@ def parse_migrate_mapq_args(argv=None):
     if args.apply and not args.output_dir:
         parser.error("--output-dir is required with --apply")
     if args.output_dir:
+        if args.output_dir.startswith("s3://"):
+            parser.error("S3 output is not supported; use a local --output-dir")
         out_real = os.path.realpath(args.output_dir)
         for p in args.inputs:
             if os.path.realpath(os.path.dirname(os.path.abspath(p))) == out_real:
@@ -1668,23 +1749,56 @@ def parse_migrate_mapq_args(argv=None):
     return args
 
 
+def _stale_partials(output_dir, basename):
+    """Hidden temp files a killed run left beside `basename` in output_dir."""
+    prefix = "." + basename + "."
+    try:
+        names = os.listdir(output_dir)
+    except FileNotFoundError:
+        return []
+    return sorted(
+        os.path.join(output_dir, n) for n in names
+        if n.startswith(prefix) and n.endswith(".partial")
+    )
+
+
+def _raise_on_sigterm(signum, frame):
+    # SystemExit unwinds through migrate_mapq_file's finally, removing its temp file.
+    raise SystemExit(128 + signum)
+
+
 def migrate_mapq_main(argv=None):
     args = parse_migrate_mapq_args(argv)
+    record_argv = sys.argv if argv is None else ["migrate-fragments-h5-mapq", *argv]
     logging.basicConfig(
         format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO,
     )
-    failed = 0
-    for path in args.inputs:
-        out = (
-            os.path.join(args.output_dir, os.path.basename(path))
-            if args.output_dir else None
-        )
-        try:
-            report = migrate_mapq_file(path, out, apply=args.apply, argv=sys.argv)
-        except (RepairAbort, OSError) as e:
-            failed += 1
-            report = {"input": path, "output": out, "status": "error", "error": str(e)}
-        print(json.dumps(report), flush=True)
+    previous = signal.signal(signal.SIGTERM, _raise_on_sigterm)
+    try:
+        failed = 0
+        for path in args.inputs:
+            out = None
+            stale = []
+            if args.output_dir:
+                out = os.path.join(args.output_dir, os.path.basename(path))
+                # Reported, not removed: a concurrent run may own the file.
+                stale = _stale_partials(args.output_dir, os.path.basename(path))
+                for p in stale:
+                    logger.warning("stale temp file from an interrupted run: %s", p)
+            try:
+                report = migrate_mapq_file(path, out, apply=args.apply, argv=record_argv)
+            except Exception as e:
+                # One bad file must not cost the rest of the batch its report.
+                failed += 1
+                report = {
+                    "input": path, "output": out, "status": "error",
+                    "error": f"{type(e).__name__}: {e}",
+                }
+            if stale:
+                report["stale_partials"] = stale
+            print(json.dumps(report), flush=True)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
     if failed:
         sys.exit(1)
 

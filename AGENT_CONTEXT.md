@@ -456,6 +456,14 @@ make docker
 **Config:** `pytest.ini` (log_level=INFO)  
 **Location:** `tests/`
 
+- `pytest.ini`'s `timeout = 300` needs `pytest-timeout`. It is declared in
+  `environment.yml` and the `dev` extra, but `biomarker_env` (used for the Batch runs)
+  lacks it, so the limit is inert there and pytest warns "Unknown config option:
+  timeout". No test relies on it to pass (slowest call 22.09 s, review r1).
+- Run from a `git archive` copy (the Batch method), the suite reports **1 skip**:
+  `test_build_provenance.py::test_revision_git_branch`, which needs the package file
+  tracked by git. In a git checkout it runs. The skip is expected, not a regression.
+
 ### 5.2 Test Files
 
 | File | Focus |
@@ -469,6 +477,7 @@ make docker
 | `test_worker_args.py` | `SubBuildArgs` dataclass (replaced positional tuple) |
 | `test_gc_cumsum_overflow.py` | Regression test for float32 cumsum saturation (~676 MB RSS) |
 | `test_gc_repair.py` | Repair tool: truncation, GC recompute, rounding, region classification, e2e (54 tests, some marked `slow`) |
+| `test_mapq_migration.py` | mapq migration: three-state classifier, phantom row, multi-contig, copy safety (SIGTERM subprocess), CLI batch contract |
 | `test_s3_bam.py` | S3 BAM/FASTA streaming (skipped when S3 not available) |
 | `test_create_duplicate_sam.py` | Generate test data for duplicate tests |
 | `test_docker_build.py` | Manual Docker vs local build comparison (not run via pytest) |
@@ -601,6 +610,28 @@ def _temporary_working_directory():
 both defects. It is `--dry-run` by default and has **not been run against production**.
 See `docs/architecture/gc_repair_tool.md` for details and
 `docs/architecture/gc_repair_tool_design.md` for the full design document.
+
+**mapq migration tool:** `migrate-fragments-h5-mapq` (`repair.migrate_mapq_main`, same
+module) handles pre-3.0.0 files whose `mapq` datasets hold only the 255 sentinel
+(TSV/BED with < 8 columns at any pre-3.0.0 version, and 8-column TSV/BED built with
+<= 2.13.3). `repair.classify_mapq` returns `no_mapq` / `sentinel_only` / `real_mapq`.
+Contract, in brief (RELEASE.md "Unreleased" is the full one):
+- Dry run by default, one JSON line per input; any error makes the exit code 1 but the
+  batch continues.
+- It **copies rather than deleting in place**, though the owner's ruling said "delete":
+  an in-place `del` does not reclaim HDF5 space and an interrupted in-place edit could
+  damage the only copy. The copy goes to a hidden `.partial` beside the output, is
+  verified, fsynced and hard-linked into place. SIGTERM is turned into `SystemExit` so
+  the temp is removed; SIGKILL leaves it, and the next run reports it as
+  `stale_partials` without deleting it.
+- **Order relative to the GC repair:** run `repair-fragments-h5-gc` first on builds from
+  2025-11-19..2025-12-17. The phantom row's `mapq=[0,0]` would otherwise make a
+  sentinel-only file read `real_mapq`; `classify_mapq` raises `RepairAbort` instead of
+  letting it be skipped silently.
+- Local files only. For S3: download, migrate into a local dir, check, upload over the
+  key yourself.
+- For an 8-column TSV source built with <= 2.13.3, a 3.0.0 rebuild recovers real MAPQ;
+  migration does not. Prefer the rebuild when the source exists.
 
 **All five `has_*` properties use `any()` semantics** (`FragmentsH5.has_gc`,
 `has_strand`, `has_methyl`, `has_mapq`, `has_fragment_end_clipped`): a file with a dataset on some

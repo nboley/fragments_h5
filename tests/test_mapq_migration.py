@@ -10,6 +10,7 @@ pre-3.0.0 sentinel dataset forged back in (sentinel_only), as
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -94,6 +95,31 @@ def out_dir(tmp_path):
     return str(d)
 
 
+def _append_phantom(path, contig="chr6"):
+    """Append the caddb89..778f4d1 phantom row: a zero final element everywhere."""
+    with h5py.File(path, "r+") as f:
+        grp = f["data"][contig]
+        for name in list(grp):
+            arr = grp[name][()]
+            arr = numpy.concatenate([arr, numpy.zeros_like(arr[:1])])
+            del grp[name]
+            grp.create_dataset(name, data=arr, dtype=arr.dtype)
+    return path
+
+
+def _add_contig(path, new="chr6b", mapq=None):
+    """Copy chr6 to a second contig; mapq: None keeps it, "drop" removes it, or an array."""
+    with h5py.File(path, "r+") as f:
+        data = f["data"]
+        data.copy(data["chr6"], data, name=new)
+        grp = data[new]
+        if mapq is not None and "mapq" in grp:
+            del grp["mapq"]
+        if mapq is not None and not isinstance(mapq, str):
+            grp.create_dataset("mapq", data=mapq, dtype="uint8")
+    return path
+
+
 def _classify(path):
     with h5py.File(path, "r") as f:
         return classify_mapq(f)
@@ -124,7 +150,7 @@ class TestClassify:
 
     def test_scan_crosses_chunk_boundary(self, tmp_path, monkeypatch):
         """A non-255 value past the first scan block is still found."""
-        monkeypatch.setattr(repair, "_MAPQ_SCAN_ROWS", 2)
+        monkeypatch.setattr(repair, "_SCAN_ROWS", 2)
         p = _build(tmp_path, "late_real", ROWS_6COL)
         arr = numpy.full((3, 2), 255, dtype="uint8")
         arr[2, 0] = 7
@@ -136,6 +162,32 @@ class TestClassify:
         with h5py.File(p, "r+") as f:
             f["data"]["chr6"].create_dataset("mapq", shape=(0, 2), dtype="uint8")
         assert _classify(p) == "sentinel_only"
+
+
+    def test_phantom_row_on_sentinel_file_is_refused(self, sentinel):
+        """F1: [255.., [0,0]] must not classify real_mapq and be skipped silently."""
+        _append_phantom(sentinel)
+        with pytest.raises(RepairAbort, match="repair-fragments-h5-gc first"):
+            _classify(sentinel)
+
+    def test_phantom_row_after_gc_truncation_is_sentinel_only(self, sentinel):
+        """The documented order: GC repair truncates the row, then migrate."""
+        _append_phantom(sentinel)
+        with h5py.File(sentinel, "r+") as f:
+            assert repair.detect_padding_row(f, "chr6") == "truncate"
+            repair.truncate_contig_datasets(f, "chr6")
+        assert _classify(sentinel) == "sentinel_only"
+
+    def test_phantom_row_on_real_file_is_real(self, real_mapq):
+        _append_phantom(real_mapq)
+        assert _classify(real_mapq) == "real_mapq"
+
+    def test_non_fragments_h5_is_refused(self, tmp_path):
+        p = str(tmp_path / "other.h5")
+        with h5py.File(p, "w") as f:
+            f.create_dataset("x", data=[1, 2])
+        with pytest.raises(RepairAbort, match="no 'data' group"):
+            _classify(p)
 
 
 class TestDryRun:
@@ -232,6 +284,47 @@ class TestApply:
         assert compute_file_sha256(src) == before
 
 
+    def test_multi_contig_removes_every_dataset(self, sentinel, out_dir):
+        _add_contig(sentinel)
+        out = os.path.join(out_dir, "m.h5")
+        report = migrate_mapq_file(sentinel, out, apply=True)
+        assert report["status"] == "migrated"
+        assert report["datasets_removed"] == ["data/chr6/mapq", "data/chr6b/mapq"]
+        assert _classify(out) == "no_mapq"
+
+    def test_mixed_file_is_skipped_and_names_sentinel_contigs(self, real_mapq, out_dir):
+        _add_contig(real_mapq, mapq=numpy.full((2, 2), 255, dtype="uint8"))
+        report = migrate_mapq_file(real_mapq, os.path.join(out_dir, "m.h5"), apply=True)
+        assert report["status"] == "skipped_real_mapq"
+        assert report["sentinel_only_contigs"] == ["chr6b"]
+        assert _dir_listing(out_dir) == []
+
+    def test_partial_file_keeps_mapq_less_contig(self, sentinel, out_dir):
+        _add_contig(sentinel, mapq="drop")
+        out = os.path.join(out_dir, "m.h5")
+        report = migrate_mapq_file(sentinel, out, apply=True)
+        assert report["datasets_removed"] == ["data/chr6/mapq"]
+        with h5py.File(out, "r") as f, h5py.File(sentinel, "r") as g:
+            assert sorted(f["data"]["chr6b"]) == sorted(g["data"]["chr6b"])
+            for name in g["data"]["chr6b"]:
+                assert numpy.array_equal(
+                    f["data"]["chr6b"][name][()], g["data"]["chr6b"][name][()]
+                )
+
+    def test_history_records_code_revision(self, sentinel, out_dir):
+        out = os.path.join(out_dir, "m.h5")
+        migrate_mapq_file(sentinel, out, apply=True)
+        with h5py.File(out, "r") as f:
+            entry = json.loads(f.attrs["_repair_history"])[-1]
+        assert "code_revision" in entry
+
+    def test_output_directory_is_fsynced(self, sentinel, out_dir, monkeypatch):
+        synced = []
+        monkeypatch.setattr(repair, "_fsync_dir", synced.append)
+        migrate_mapq_file(sentinel, os.path.join(out_dir, "m.h5"), apply=True)
+        assert synced == [out_dir]
+
+
 class TestSafety:
     def test_existing_output_is_refused(self, sentinel, out_dir):
         out = os.path.join(out_dir, "m.h5")
@@ -248,7 +341,7 @@ class TestSafety:
             migrate_mapq_file(sentinel, sentinel, apply=True)
         assert compute_file_sha256(sentinel) == before
 
-    def test_interrupted_run_leaves_nothing(self, sentinel, out_dir, monkeypatch):
+    def test_keyboard_interrupt_leaves_nothing(self, sentinel, out_dir, monkeypatch):
         def boom(*a, **k):
             raise KeyboardInterrupt
 
@@ -303,6 +396,43 @@ class TestSafety:
             os.chmod(out_dir, stat.S_IRWXU)
         assert _dir_listing(out_dir) == []
 
+    def test_input_replaced_after_classification_is_refused(
+        self, sentinel, out_dir, monkeypatch
+    ):
+        """L4: real MAPQ written between the first classify and the hash."""
+        real_sha = repair.compute_file_sha256
+        calls = []
+
+        def swap_then_hash(path):
+            if not calls and path == sentinel:
+                with h5py.File(sentinel, "r+") as f:
+                    f["data"]["chr6"]["mapq"][0, 0] = 30
+            calls.append(path)
+            return real_sha(path)
+
+        monkeypatch.setattr(repair, "compute_file_sha256", swap_then_hash)
+        with pytest.raises(RepairAbort, match="input changed"):
+            migrate_mapq_file(sentinel, os.path.join(out_dir, "m.h5"), apply=True)
+        assert _dir_listing(out_dir) == []
+
+    def test_sigterm_leaves_no_partial(self, sentinel, out_dir):
+        """F2: the CLI turns SIGTERM into SystemExit so the temp file is removed."""
+        script = (
+            "import os, signal, sys, time\n"
+            "from fragments_h5 import repair\n"
+            "def stall(*a, **k):\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    time.sleep(30)\n"
+            "repair.write_repair_history = stall\n"
+            "repair.migrate_mapq_main(sys.argv[1:])\n"
+        )
+        r = subprocess.run(
+            [sys.executable, "-c", script, sentinel, "--apply", "--output-dir", out_dir],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 128 + 15, r.stderr
+        assert _dir_listing(out_dir) == []
+
     def test_s3_input_is_refused(self):
         with pytest.raises(RepairAbort, match="S3"):
             migrate_mapq_file("s3://bucket/key.h5", None)
@@ -334,6 +464,65 @@ class TestCli:
         assert exc.value.code == 1
         line = json.loads(capsys.readouterr().out)
         assert line["status"] == "error"
+
+    def test_non_fragments_file_does_not_stop_the_batch(
+        self, sentinel, no_mapq, out_dir, tmp_path, capsys
+    ):
+        """F5: one line per file, the bad one reported as an error, exit 1."""
+        bad = str(tmp_path / "other.h5")
+        with h5py.File(bad, "w") as f:
+            f.create_dataset("x", data=[1])
+        with pytest.raises(SystemExit) as exc:
+            migrate_mapq_main([sentinel, bad, no_mapq, "--apply", "--output-dir", out_dir])
+        assert exc.value.code == 1
+        lines = [json.loads(l) for l in capsys.readouterr().out.splitlines()]
+        assert [l["status"] for l in lines] == ["migrated", "error", "skipped_no_mapq"]
+        assert "no 'data' group" in lines[1]["error"]
+
+    def test_s3_output_dir_is_refused(self, sentinel):
+        with pytest.raises(SystemExit):
+            migrate_mapq_main([sentinel, "--apply", "--output-dir", "s3://bucket/prefix"])
+
+    def test_duplicate_basenames_are_refused(self, sentinel, tmp_path, out_dir):
+        other = tmp_path / "elsewhere"
+        other.mkdir()
+        twin = str(other / os.path.basename(sentinel))
+        with open(sentinel, "rb") as a, open(twin, "wb") as b:
+            b.write(a.read())
+        with pytest.raises(SystemExit):
+            migrate_mapq_main([sentinel, twin, "--output-dir", out_dir])
+
+    def test_explicit_argv_is_recorded(self, sentinel, out_dir, capsys):
+        """L2: history records the argv given, not the process's sys.argv."""
+        argv = [sentinel, "--apply", "--output-dir", out_dir]
+        migrate_mapq_main(argv)
+        out = os.path.join(out_dir, os.path.basename(sentinel))
+        with h5py.File(out, "r") as f:
+            entry = json.loads(f.attrs["_repair_history"])[-1]
+        assert entry["argv"] == ["migrate-fragments-h5-mapq", *argv]
+
+    def test_stale_partial_is_reported_not_removed(self, sentinel, out_dir, capsys):
+        stale = os.path.join(out_dir, "." + os.path.basename(sentinel) + ".abc.partial")
+        open(stale, "w").close()
+        migrate_mapq_main([sentinel, "--output-dir", out_dir])
+        line = json.loads(capsys.readouterr().out)
+        assert line["stale_partials"] == [stale]
+        assert os.path.exists(stale)
+
+    def test_console_script_resolves(self):
+        """pyproject's entry point names migrate_mapq_main.
+
+        Read from pyproject.toml, not importlib.metadata: an editable install that was
+        never refreshed (biomarker_env reports 2.11.0) has no such entry point.
+        """
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "pyproject.toml")) as f:
+            text = f.read()
+        m = re.search(r'^migrate-fragments-h5-mapq\s*=\s*"([\w.]+):(\w+)"', text, re.M)
+        assert m, "migrate-fragments-h5-mapq missing from [project.scripts]"
+        import importlib
+        target = getattr(importlib.import_module(m.group(1)), m.group(2))
+        assert target is migrate_mapq_main
 
     def test_dry_run_cli_subprocess(self, sentinel):
         r = subprocess.run(
