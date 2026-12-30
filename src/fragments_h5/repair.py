@@ -1,10 +1,13 @@
-"""Console script repair-fragments-h5-gc.
+"""Console scripts repair-fragments-h5-gc and migrate-fragments-h5-mapq.
 
-Repairs two defects in fragment H5 files:
+repair-fragments-h5-gc (main) repairs two defects in fragment H5 files:
 1. GC float32 cumsum saturation (commit 95c76f5, fixed 2026-03-09)
 2. Trailing phantom padding row (commit 778f4d1, fixed 2025-12-17)
 
 See docs/architecture/gc_repair_tool_design.md for the full design document.
+
+migrate-fragments-h5-mapq (migrate_mapq_main) writes a copy of a pre-3.0.0 file
+without its sentinel-only mapq datasets; see the section at the end of this module.
 """
 
 import argparse
@@ -1430,6 +1433,259 @@ def main(argv=None):
             logger.info("Cumsum cache: %s (%.1f GB)", cache_path, cache_size / 1e9)
 
     if aborted or errored:
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Sentinel-only mapq migration (console script migrate-fragments-h5-mapq)
+# ---------------------------------------------------------------------------
+#
+# Before 3.0.0 the mapq dataset was written unconditionally, filled with the 255
+# "unknown" sentinel when the input carried no MAPQ. Such a dataset holds no
+# information, and its presence makes has_mapq True. The migration writes a NEW
+# file without it; the source is only ever opened read-only.
+
+MAPQ_SENTINEL = 255
+MAPQ_STATES = ("no_mapq", "sentinel_only", "real_mapq")
+_MAPQ_SCAN_ROWS = 1 << 20
+
+
+def classify_mapq(h5_file):
+    """Classify a fragments H5 file's mapq datasets into one of MAPQ_STATES.
+
+    no_mapq:       no contig has a mapq dataset (a 3.0.0 file without MAPQ).
+    sentinel_only: at least one contig has one, and every value in every one is 255.
+    real_mapq:     some value somewhere is not 255.
+
+    "Present" is decided first, so an empty set of datasets is never sentinel_only.
+    A file whose present datasets are all zero-length is sentinel_only: it carries
+    no values either way.
+    """
+    data = h5_file["data"]
+    present = [data[c]["mapq"] for c in data if "mapq" in data[c]]
+    if not present:
+        return "no_mapq"
+    for ds in present:
+        for lo in range(0, ds.shape[0], _MAPQ_SCAN_ROWS):
+            if (ds[lo:lo + _MAPQ_SCAN_ROWS] != MAPQ_SENTINEL).any():
+                return "real_mapq"
+    return "sentinel_only"
+
+
+def build_mapq_migration_entry(source_path, source_sha256, removed, argv):
+    """Build one _repair_history JSON element for the mapq migration."""
+    try:
+        version = importlib.metadata.version("fragments-h5")
+    except importlib.metadata.PackageNotFoundError:
+        version = "unknown"
+    return {
+        "tool": "migrate-fragments-h5-mapq",
+        "version": version,
+        "argv": argv,
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "reason": (
+            "pre-3.0.0 mapq dataset holding only the 255 'unknown' sentinel; "
+            "removed so has_mapq reports False (see RELEASE.md 3.0.0)"
+        ),
+        "datasets_removed": removed,
+        "source_path": source_path,
+        "source_sha256": source_sha256,
+    }
+
+
+def _copy_without_mapq(src, dst):
+    """Copy every object and attr of src into dst except data/*/mapq.
+
+    h5py's copy (H5Ocopy) keeps each dataset's dtype, chunking and filters.
+    Returns the list of removed dataset paths.
+    """
+    for name, val in src.attrs.items():
+        dst.attrs[name] = val
+    removed = []
+    for key in src:
+        if key != "data":
+            src.copy(src[key], dst, name=key)
+            continue
+        dst_data = dst.create_group("data")
+        for name, val in src["data"].attrs.items():
+            dst_data.attrs[name] = val
+        for contig in src["data"]:
+            sgrp = src["data"][contig]
+            dgrp = dst_data.create_group(contig)
+            for name, val in sgrp.attrs.items():
+                dgrp.attrs[name] = val
+            for ds_name in sgrp:
+                if ds_name == "mapq":
+                    removed.append(f"data/{contig}/mapq")
+                    continue
+                sgrp.copy(sgrp[ds_name], dgrp, name=ds_name)
+    return removed
+
+
+def _attrs_equal(a, b, exclude=()):
+    keys_a = set(a.attrs) - set(exclude)
+    keys_b = set(b.attrs) - set(exclude)
+    if keys_a != keys_b:
+        return False
+    return all(numpy.array_equal(a.attrs[k], b.attrs[k]) for k in keys_a)
+
+
+def _verify_migrated_copy(src, dst, removed):
+    """Check dst equals src minus the removed datasets. Raises RepairAbort."""
+    if hash_attrs_excluding(src) != hash_attrs_excluding(dst):
+        raise RepairAbort("root attrs differ after copy")
+    removed = set(removed)
+    src_paths, dst_paths = [], []
+    src.visit(src_paths.append)
+    dst.visit(dst_paths.append)
+    expected = sorted(p for p in src_paths if p not in removed)
+    if expected != sorted(dst_paths):
+        raise RepairAbort(
+            f"object set differs after copy: missing="
+            f"{sorted(set(expected) - set(dst_paths))[:5]} extra="
+            f"{sorted(set(dst_paths) - set(expected))[:5]}"
+        )
+    for path in expected:
+        s, d = src[path], dst[path]
+        if not _attrs_equal(s, d):
+            raise RepairAbort(f"attrs of {path} differ after copy")
+        if isinstance(s, h5py.Dataset):
+            if s.dtype != d.dtype or s.shape != d.shape:
+                raise RepairAbort(f"{path} dtype/shape differ after copy")
+            if s.shape == ():
+                if not numpy.array_equal(s[()], d[()]):
+                    raise RepairAbort(f"{path} differs after copy")
+                continue
+            for lo in range(0, s.shape[0], _MAPQ_SCAN_ROWS):
+                sl = slice(lo, lo + _MAPQ_SCAN_ROWS)
+                if not numpy.array_equal(s[sl], d[sl]):
+                    raise RepairAbort(f"{path} differs after copy")
+    if classify_mapq(dst) != "no_mapq":
+        raise RepairAbort("migrated copy still carries a mapq dataset")
+
+
+def migrate_mapq_file(input_path, output_path, apply=False, argv=None):
+    """Migrate one file. Returns a report dict; never modifies input_path.
+
+    Statuses: skipped_no_mapq / skipped_real_mapq (nothing written, so a re-run on
+    a migrated file is a no-op), dry_run_would_migrate, migrated.
+
+    With apply=True the copy is built in a hidden temp file beside output_path,
+    verified, fsynced, then hard-linked into place, which fails if output_path
+    already exists. An interrupted run leaves no file at output_path, and the
+    temp file is removed on any exception.
+    """
+    if input_path.startswith("s3://"):
+        raise RepairAbort("S3 inputs are not supported; download the file first")
+    with h5py.File(input_path, "r") as src:
+        state = classify_mapq(src)
+        data = src["data"]
+        contigs = [c for c in data if "mapq" in data[c]]
+        mapq_bytes = sum(data[c]["mapq"].id.get_storage_size() for c in contigs)
+    report = {
+        "input": input_path,
+        "output": output_path,
+        "state": state,
+        "mapq_contigs": len(contigs),
+        "mapq_storage_bytes": int(mapq_bytes),
+    }
+    if state != "sentinel_only":
+        report["status"] = f"skipped_{state}"
+        return report
+    if output_path is None:
+        if apply:
+            raise RepairAbort("an output path is required to migrate")
+    elif os.path.realpath(output_path) == os.path.realpath(input_path):
+        raise RepairAbort("output must differ from input")
+    elif os.path.exists(output_path):
+        raise RepairAbort(f"output {output_path} already exists")
+    if not apply:
+        report["status"] = "dry_run_would_migrate"
+        return report
+
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    fd, tmp_path = tempfile.mkstemp(
+        prefix="." + os.path.basename(output_path) + ".", suffix=".partial", dir=out_dir,
+    )
+    os.close(fd)
+    # mkstemp creates 0600; give the output the mode an ordinary create would.
+    umask = os.umask(0)
+    os.umask(umask)
+    os.chmod(tmp_path, 0o666 & ~umask)
+    try:
+        source_sha256 = compute_file_sha256(input_path)
+        with h5py.File(input_path, "r") as src, h5py.File(tmp_path, "w") as dst:
+            removed = _copy_without_mapq(src, dst)
+            _verify_migrated_copy(src, dst, removed)
+            write_repair_history(dst, build_mapq_migration_entry(
+                os.path.abspath(input_path), source_sha256, removed,
+                list(sys.argv if argv is None else argv),
+            ))
+        if compute_file_sha256(input_path) != source_sha256:
+            raise RepairAbort("input changed while it was being migrated")
+        with open(tmp_path, "rb") as f:
+            os.fsync(f.fileno())
+        os.link(tmp_path, output_path)
+    finally:
+        os.unlink(tmp_path)
+    report["status"] = "migrated"
+    report["datasets_removed"] = removed
+    report["source_sha256"] = source_sha256
+    return report
+
+
+def parse_migrate_mapq_args(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="migrate-fragments-h5-mapq",
+        description=(
+            "Write a copy of each pre-3.0.0 fragments H5 whose mapq datasets hold "
+            "only the 255 'unknown' sentinel, without those datasets, so has_mapq "
+            "is False. Inputs are opened read-only and never modified. Files with no "
+            "mapq dataset or with real MAPQ values are reported and skipped. "
+            "Dry run by default."
+        ),
+    )
+    parser.add_argument("inputs", nargs="+", help="Local fragments H5 files.")
+    parser.add_argument(
+        "--output-dir",
+        help="Directory for migrated copies (same basename as each input). "
+             "Required with --apply; must not be the directory of any input.",
+    )
+    parser.add_argument(
+        "--apply", action="store_true", help="Write the migrated copies.",
+    )
+    args = parser.parse_args(argv)
+    if args.apply and not args.output_dir:
+        parser.error("--output-dir is required with --apply")
+    if args.output_dir:
+        out_real = os.path.realpath(args.output_dir)
+        for p in args.inputs:
+            if os.path.realpath(os.path.dirname(os.path.abspath(p))) == out_real:
+                parser.error(f"--output-dir is the directory of input {p}")
+        names = [os.path.basename(p) for p in args.inputs]
+        if len(names) != len(set(names)):
+            parser.error("inputs share a basename; their outputs would collide")
+    return args
+
+
+def migrate_mapq_main(argv=None):
+    args = parse_migrate_mapq_args(argv)
+    logging.basicConfig(
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO,
+    )
+    failed = 0
+    for path in args.inputs:
+        out = (
+            os.path.join(args.output_dir, os.path.basename(path))
+            if args.output_dir else None
+        )
+        try:
+            report = migrate_mapq_file(path, out, apply=args.apply, argv=sys.argv)
+        except (RepairAbort, OSError) as e:
+            failed += 1
+            report = {"input": path, "output": out, "status": "error", "error": str(e)}
+        print(json.dumps(report), flush=True)
+    if failed:
         sys.exit(1)
 
 

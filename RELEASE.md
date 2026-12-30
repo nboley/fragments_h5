@@ -25,6 +25,31 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
 
 ## Changelog
 
+### Unreleased
+
+**Added:**
+- `migrate-fragments-h5-mapq` (`fragments_h5.repair:migrate_mapq_main`) and
+  `fragments_h5.repair.classify_mapq`. The classifier returns `no_mapq`, `sentinel_only`
+  or `real_mapq` by scanning every value of every `mapq` dataset. The tool writes a new
+  file only for `sentinel_only`; the other two states are reported and skipped.
+  ```bash
+  migrate-fragments-h5-mapq a.h5 b.h5                               # dry run: one JSON line per file
+  migrate-fragments-h5-mapq a.h5 b.h5 --apply --output-dir migrated/
+  ```
+- Behaviour of the tool:
+  - The input is opened read-only and never modified. The output has the same basename
+    in `--output-dir`, which must not be an input's directory. An existing output is an
+    error, never overwritten.
+  - The copy is built in a hidden `.partial` temp file beside the output, verified
+    (root attrs, every object and attr, every dataset value, no `mapq` left), fsynced and
+    then hard-linked into place. An interrupted or failed run leaves no output and no
+    temp file.
+  - The copy carries a `_repair_history` entry: tool, version, argv, timestamp, the
+    removed dataset paths, and the source path and SHA-256.
+  - A re-run on a migrated file reports `skipped_no_mapq` and writes nothing.
+  - S3 inputs are refused; download first. To replace the original, move the copy over
+    it yourself after checking it.
+
 ### v3.0.0 (2026-12-28)
 
 **Breaking:**
@@ -69,8 +94,9 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
 
 **Known limitation — the bug this release fixes is still live in every pre-3.0.0 file:**
 - Every file built before 3.0.0 has a `mapq` dataset, so `has_mapq` is `True` for all of
-  them, including TSV/BED builds with fewer than 8 columns whose `mapq` is 255 sentinels
-  only. A consumer that guards a `min_mapq` filter with `has_mapq` still gets zero
+  them, including every TSV/BED build, whose `mapq` is 255 sentinels only. Before 3.0.0
+  the TSV reader never read MAPQ columns, so an 8-column TSV built with 2.13.3 is also
+  sentinel-only (measured: `em_evidence/single-end-mapq/migration/legacy_probe.log`). A consumer that guards a `min_mapq` filter with `has_mapq` still gets zero
   fragments from such a file, because every value reads back as -1.
 - Detect it: the file is TSV-built, has a `mapq` dataset, and every value is 255
   (`fetch_array(..., return_mapqs=True)` returns all -1). A file with real MAPQ has values
@@ -89,8 +115,10 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
   ```
   Check for `sentinel_only`, never for "not real": an empty generator under `all()` is
   `True`, so a test that skips absent datasets flags every correct 3.0.0 file.
-- Remedy: rebuild the file with 3.0.0 from its TSV/BED. The rebuilt file has no `mapq`
-  dataset and reports `has_mapq == False`.
+- Remedy: `migrate-fragments-h5-mapq` (unreleased, see above). It writes a copy of the
+  file without its sentinel-only `mapq` datasets, so the copy reports
+  `has_mapq == False`. An all-255 dataset carries no information, so nothing is lost and
+  no rebuild from TSV/BED is needed. Rebuilding with 3.0.0 still gives the same result.
 
 **Known callers that raise on a 3.0.0 file without `mapq`** (found by grep, 2026-12-29;
 they raise `ValueError`/`KeyError`, none returns a wrong answer silently):

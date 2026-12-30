@@ -174,7 +174,7 @@ fragments_h5/
 │   ├── fragments_h5.py         # Core: FragmentsH5 class, build logic
 │   ├── fragment.py             # Fragment dataclass, BAM parsing
 │   ├── sequence.pyx            # Cython: GC calculation, one-hot encoding
-│   ├── repair.py               # CLI entry point (repair-fragments-h5-gc)
+│   ├── repair.py               # CLI entry points (repair-fragments-h5-gc, migrate-fragments-h5-mapq)
 │   └── _logging.py             # Logging configuration
 ├── tests/                      # pytest test suite
 │   ├── data/                   # Test BAMs, FASTA files
@@ -187,6 +187,7 @@ fragments_h5/
 │   ├── test_worker_args.py         # SubBuildArgs dataclass tests
 │   ├── test_gc_cumsum_overflow.py  # Regression test for float32 saturation bug
 │   ├── test_gc_repair.py           # Repair tool tests (54 tests)
+│   ├── test_mapq_migration.py      # Sentinel-only mapq migration tests
 │   ├── test_s3_bam.py          # S3 streaming tests (conditional)
 │   ├── test_create_duplicate_sam.py
 │   ├── test_docker_build.py    # Manual Docker test
