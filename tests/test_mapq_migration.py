@@ -479,9 +479,28 @@ class TestCli:
         assert [l["status"] for l in lines] == ["migrated", "error", "skipped_no_mapq"]
         assert "no 'data' group" in lines[1]["error"]
 
-    def test_s3_output_dir_is_refused(self, sentinel):
-        with pytest.raises(SystemExit):
+    def test_s3_output_dir_is_refused(self, sentinel, capsys):
+        with pytest.raises(SystemExit) as exc:
             migrate_mapq_main([sentinel, "--apply", "--output-dir", "s3://bucket/prefix"])
+        assert exc.value.code == 2
+        assert "S3 output is not supported" in capsys.readouterr().err
+
+    def test_unexpected_exception_does_not_stop_the_batch(
+        self, sentinel, no_mapq, monkeypatch, capsys
+    ):
+        real = repair.migrate_mapq_file
+
+        def flaky(path, *a, **k):
+            if path == sentinel:
+                raise ValueError("boom")
+            return real(path, *a, **k)
+
+        monkeypatch.setattr(repair, "migrate_mapq_file", flaky)
+        with pytest.raises(SystemExit):
+            migrate_mapq_main([sentinel, no_mapq])
+        lines = [json.loads(l) for l in capsys.readouterr().out.splitlines()]
+        assert [l["status"] for l in lines] == ["error", "skipped_no_mapq"]
+        assert lines[0]["error"] == "ValueError: boom"
 
     def test_duplicate_basenames_are_refused(self, sentinel, tmp_path, out_dir):
         other = tmp_path / "elsewhere"
