@@ -629,9 +629,44 @@ class TestProvenance:
         ("2.11.0", "git:v3.0.0-3-gc9a1b6b", "3.0.0", False),
         ("3.0.0", "dist:3.0.0", "3.0.0", True),
         ("3.0.0", "baked:abc1234", None, True),
+        ("3.0.0", "git:x", "3.1.0", False),
     ])
     def test_problem_rules(self, version, revision, source, verified):
         assert (repair._provenance_problem(version, revision, source) is None) == verified
+
+    def test_source_tree_version_reads_this_tree(self):
+        """R3-2: the real lookup finds this checkout's pyproject.toml version."""
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "pyproject.toml")
+        with open(path) as f:
+            expected = re.search(r'^version\s*=\s*"([^"]+)"', f.read(), re.M).group(1)
+        assert repair._source_tree_version() == expected
+
+    def test_source_tree_version_ignores_foreign_pyproject(self, tmp_path, monkeypatch):
+        """R3-3: a pyproject.toml for another project three levels up is not ours."""
+        pkg = tmp_path / "src" / "fragments_h5"
+        pkg.mkdir(parents=True)
+        monkeypatch.setattr(repair, "__file__", str(pkg / "repair.py"))
+        (tmp_path / "pyproject.toml").write_text('[project]\nname = "other"\nversion = "9.9.9"\n')
+        assert repair._source_tree_version() is None
+        (tmp_path / "pyproject.toml").write_text(
+            '[project]\nname = "fragments-h5"\nversion = "9.9.9"\n')
+        assert repair._source_tree_version() == "9.9.9"
+
+    def test_stale_install_refused_from_git_checkout(self, sentinel, out_dir, monkeypatch, capsys):
+        """R3-2: git resolves (git: prefix passes) but the installed metadata is stale.
+        Only the version-mismatch rule, fed by the real source-tree lookup, refuses."""
+        from fragments_h5 import fragments_h5 as fh5_module
+        import importlib.metadata
+        monkeypatch.setattr(fh5_module, "_resolve_build_code_revision",
+                            lambda: "git:v3.0.0-0-gabc1234")
+        monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.11.0")
+        assert repair._source_tree_version() not in (None, "2.11.0")
+        with pytest.raises(SystemExit) as exc:
+            migrate_mapq_main([sentinel, "--apply", "--output-dir", out_dir])
+        assert exc.value.code == 2
+        assert "pyproject.toml says" in capsys.readouterr().err
+        assert _dir_listing(out_dir) == []
 
     def test_apply_refused_when_git_fails(self, sentinel, out_dir, monkeypatch, capsys):
         """The git step times out (as measured at 5.01 s under load) and the
