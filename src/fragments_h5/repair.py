@@ -655,10 +655,7 @@ def build_repair_history_entry(
     contigs_truncated, has_gc, argv,
 ):
     """Build one _repair_history JSON element per §9.1."""
-    try:
-        version = importlib.metadata.version("fragments-h5")
-    except importlib.metadata.PackageNotFoundError:
-        version = "unknown"
+    version = _get_version()
 
     datasets = []
     if contigs_truncated > 0:
@@ -1250,9 +1247,17 @@ def process_one_target(key, bucket, args, fasta_sha256, ledger_ok_keys):
 
 def _get_version():
     try:
-        return importlib.metadata.version("fragments-h5")
+        version = importlib.metadata.version("fragments-h5")
     except importlib.metadata.PackageNotFoundError:
-        return "unknown"
+        version = None
+
+    # In an editable install the dist-info version goes stale on bumps.
+    # Cross-check against pyproject.toml in the source tree.
+    from .fragments_h5 import _read_pyproject_version
+    source_version = _read_pyproject_version()
+    if source_version is not None:
+        return source_version
+    return version or "unknown"
 
 
 # ---------------------------------------------------------------------------
