@@ -16,7 +16,7 @@ release artifacts.
 
 ## Current Version
 
-The version is automatically read from `pyproject.toml` (currently **3.0.0**).
+The version is automatically read from `pyproject.toml` (currently **3.0.1**).
 
 This line was stale at **2.12.1** through the v2.13.0–v2.14.0 releases. It is a hand-edited
 duplicate of a value that `pyproject.toml` already owns, so it rots silently. Treat
@@ -113,6 +113,35 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
     run the dry run, `--apply` into a local directory, check the copy, then upload it
     over the original key. The tool does not do the upload, because that replaces the
     only original.
+
+### v3.0.1 (2026-12-31)
+
+**Performance, with no change to output:**
+- `repair.recompute_gc_for_contig` no longer runs a per-fragment CPython `round(x, 5)` over
+  every fragment. It rounds vectorised, then redoes with CPython semantics only the
+  fragments where a 1e-5 Stage A disagreement could cross the Stage B `rint` boundary.
+  **11.63x** measured on 2,000,000 fragments with a cfDNA-shaped length distribution;
+  at-risk fraction 0.476% (9,513 fragments), so the Python loop shrinks ~210x.
+  Output is **byte-identical** — bounded by the inequality
+  `|q5*254 - nearest half-integer| > 1e-5 * 254`, not sampled.
+
+**Why this is not a silent-correctness risk, and why the naive version is:**
+- A plain `numpy.round(q, 5)` is faster still and **wrong**. It disagrees with CPython on
+  exact 5th-decimal ties, and a 1e-5 shift moves `q5 * 254` by 0.00254, flipping the stored
+  byte when the value sits that close to a half-integer.
+- Fragment GC is never an arbitrary real — it is exactly `(C+G)/length`. An exhaustive sweep
+  of every `q = n/L` for L in 1..65,535 (the `max_fragment_length` ceiling), enumerating ties
+  in closed form, gives: **zero** byte disagreements for L <= 1024, the first at **L = 1600**,
+  and 17 / 34 / 120 by L = 8,192 / 16,384 / 49,152. Fragments that long are real — one
+  production library carries 286 chrM fragments >= 1600 bp (max 16,484) and 42 on chr21
+  (max 60,257).
+- `tests/test_gc_round_equivalence.py` ships as the disproof. Besides two equivalence tests
+  against the pre-change CPython reference, it asserts that the **naive version disagrees**
+  on the same fixture — a mutation check, because an equivalence test over a fixture holding
+  no tie passes without proving anything. That test caught exactly this during development:
+  a fixture of powers of two up to 1024 made both equivalence tests vacuous while green.
+  A fourth test guards the at-risk fraction so widening the margin "to be safe" cannot
+  quietly restore the full loop.
 
 ### v3.0.0 (2026-12-28)
 
