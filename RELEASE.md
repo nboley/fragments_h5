@@ -25,7 +25,7 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
 
 ## Changelog
 
-### v3.0.1 (unreleased)
+### v3.0.1 (2026-12-31)
 
 **Performance, with no change to output:**
 - `repair.recompute_gc_for_contig` no longer runs a per-fragment CPython `round(x, 5)` over
