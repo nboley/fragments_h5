@@ -630,6 +630,12 @@ class TestProvenance:
         ("3.0.0", "dist:3.0.0", "3.0.0", True),
         ("3.0.0", "baked:abc1234", None, True),
         ("3.0.0", "git:x", "3.1.0", False),
+        # R3-1 Option A: dist-editable:X is verified only when the source tree says X
+        ("3.0.0", "dist-editable:3.0.0", "3.0.0", True),
+        ("3.0.0", "dist-editable:3.0.0", None, False),
+        ("3.0.0", "dist-editable:2.11.0", "3.0.0", False),
+        ("2.11.0", "dist-editable:2.11.0", "3.0.0", False),
+        ("3.0.0", "dist-editable:", "3.0.0", False),
     ])
     def test_problem_rules(self, version, revision, source, verified):
         assert (repair._provenance_problem(version, revision, source) is None) == verified
@@ -666,6 +672,47 @@ class TestProvenance:
             migrate_mapq_main([sentinel, "--apply", "--output-dir", out_dir])
         assert exc.value.code == 2
         assert "pyproject.toml says" in capsys.readouterr().err
+        assert _dir_listing(out_dir) == []
+
+    def _as_archive_copy(self, monkeypatch, installed):
+        """A `git archive` copy: no git, so the resolver falls back to dist-editable."""
+        from fragments_h5 import fragments_h5 as fh5_module
+        import importlib.metadata
+        monkeypatch.setattr(fh5_module, "_resolve_build_code_revision",
+                            lambda: f"dist-editable:{installed}")
+        monkeypatch.setattr(importlib.metadata, "version", lambda name: installed)
+
+    def test_refreshed_editable_archive_copy_migrates(self, sentinel, out_dir, monkeypatch,
+                                                      capsys):
+        """R3-1 Option A: the source tree confirms dist-editable:X, so --apply writes."""
+        source = repair._source_tree_version()
+        assert source is not None
+        self._as_archive_copy(monkeypatch, source)
+        migrate_mapq_main([sentinel, "--apply", "--output-dir", out_dir])
+        assert json.loads(capsys.readouterr().out)["status"] == "migrated"
+        entry = self._entry(out_dir, sentinel)
+        assert entry["code_revision"] == f"dist-editable:{source}"
+        assert entry["version"] == source
+        assert "provenance_problem" not in entry or entry["provenance_problem"] is None
+
+    def test_stale_editable_archive_copy_refused(self, sentinel, out_dir, monkeypatch,
+                                                 capsys):
+        self._as_archive_copy(monkeypatch, "2.11.0")
+        with pytest.raises(SystemExit) as exc:
+            migrate_mapq_main([sentinel, "--apply", "--output-dir", out_dir])
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "pyproject.toml says" in err and "wrong code" not in err
+        assert _dir_listing(out_dir) == []
+
+    def test_editable_without_source_tree_refused(self, sentinel, out_dir, monkeypatch,
+                                                  capsys):
+        self._as_archive_copy(monkeypatch, "3.0.0")
+        monkeypatch.setattr(repair, "_source_tree_version", lambda: None)
+        with pytest.raises(SystemExit) as exc:
+            migrate_mapq_main([sentinel, "--apply", "--output-dir", out_dir])
+        assert exc.value.code == 2
+        assert "no source-tree pyproject.toml confirms" in capsys.readouterr().err
         assert _dir_listing(out_dir) == []
 
     def test_apply_refused_when_git_fails(self, sentinel, out_dir, monkeypatch, capsys):

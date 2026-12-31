@@ -72,10 +72,17 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
     exceeds its 5 s timeout, which was measured under host load. `code_sha256` names the
     code in every run mode.
   - **`--apply` refuses to run when the version cannot be verified**: `code_revision`
-    is not `git:`, `baked:` or `dist:`, or the installed version differs from the source
-    tree's `pyproject.toml`. It exits 2 before reading any input. Refresh the install
-    (`pip install -e .` in the env that runs the tool), or pass
-    `--allow-unverified-version`; the entry then records `provenance_problem` and
+    is not `git:`, `baked:` or `dist:` (a `dist-editable:X` revision counts as verified
+    only when the source tree's `pyproject.toml` says X), or the installed version
+    differs from the source tree's `pyproject.toml`. It exits 2 before reading any
+    input. The two causes have different fixes. A stale install (installed 2.11.0,
+    source 3.0.0) is refused in every run mode, git checkout or `git archive` copy;
+    reinstall from the tree you run (`pip install -e .`). A `dist-editable:` revision
+    with no source tree beside the package cannot be confirmed by any reinstall; run
+    from the source tree, or use a wheel or the container (`dist:`/`baked:`). The
+    container built at the merge commit with `BUILD_CODE_REVISION` is where production
+    migrations run. Otherwise pass `--allow-unverified-version`; the entry then records
+    `provenance_problem` and
     `provenance_override: true`. A dry run writes no record and is never refused. The
     refuse-or-warn choice is one constant, `UNVERIFIED_VERSION_POLICY` in `repair.py`.
   - A re-run on a migrated file reports `skipped_no_mapq` and writes nothing.

@@ -1525,6 +1525,7 @@ def classify_mapq(h5_file):
 # writes. This constant is the only place the policy lives.
 UNVERIFIED_VERSION_POLICY = "refuse"
 _VERIFIED_REVISION_PREFIXES = ("git:", "baked:", "dist:")
+_EDITABLE_REVISION_PREFIX = "dist-editable:"
 
 
 def _code_sha256():
@@ -1562,18 +1563,26 @@ def _source_tree_version():
 
 
 def _provenance_problem(version, code_revision, source_version):
-    """Why the recorded version cannot be trusted, or None when it can."""
-    if not (code_revision or "").startswith(_VERIFIED_REVISION_PREFIXES):
-        return (
-            f"code_revision {code_revision!r} is not git:/baked:/dist: (a git archive "
-            "copy, a stale editable install, or git describe timing out)"
-        )
+    """Why the recorded version cannot be trusted, or None when it can.
+
+    A `dist-editable:X` revision (a `git archive` copy, or git describe timing out)
+    counts as verified only when the source tree's pyproject.toml confirms X.
+    """
+    revision = code_revision or ""
     if source_version is not None and source_version != version:
         return (
             f"installed metadata says {version} but the source tree's pyproject.toml "
-            f"says {source_version} (refresh the install)"
+            f"says {source_version} (a stale install; reinstall from this tree)"
         )
-    return None
+    if revision.startswith(_VERIFIED_REVISION_PREFIXES):
+        return None
+    if (revision.startswith(_EDITABLE_REVISION_PREFIX) and source_version is not None
+            and revision[len(_EDITABLE_REVISION_PREFIX):] == source_version):
+        return None
+    return (
+        f"code_revision {code_revision!r} cannot be verified: it is not "
+        "git:/baked:/dist:, and no source-tree pyproject.toml confirms its version"
+    )
 
 
 def migration_provenance():
@@ -1608,7 +1617,8 @@ def _enforce_provenance_policy(provenance, allow_unverified_version):
         logger.warning("writing an unverified version into history: %s", problem)
         return
     raise UnverifiedVersion(
-        f"refusing --apply: {problem}. The history entry would name the wrong code. "
+        f"refusing --apply: {problem}. The version the history entry would record "
+        "cannot be verified (code_sha256 is unaffected). "
         "Pass --allow-unverified-version to write anyway (recorded in the entry)"
     )
 
