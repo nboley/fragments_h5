@@ -17,10 +17,12 @@ import importlib.metadata
 import json
 import logging
 import os
+import re
 import signal
 import struct
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 import h5py
@@ -1484,8 +1486,11 @@ def _mapq_contig_states(h5_file):
                     and detect_padding_row(h5_file, contig) == "truncate"):
                 raise RepairAbort(
                     f"contig {contig}: mapq is all 255 except a phantom padding row "
-                    f"(mapq={ds[n - 1].tolist()}); run repair-fragments-h5-gc first, "
-                    "then migrate"
+                    f"(mapq={ds[n - 1].tolist()}); remove the row first with "
+                    "`repair-fragments-h5-gc --local-file FILE --apply [--fasta FA "
+                    "--expect-fasta-sha256 SHA]` (gc-bearing files need both; one "
+                    "file per run unless --max-files N), which EDITS FILE IN PLACE, "
+                    "so run it on a copy; then migrate. See RELEASE.md"
                 )
             states[contig] = "real_mapq"
             break
@@ -1514,24 +1519,119 @@ def classify_mapq(h5_file):
     return "sentinel_only"
 
 
-def build_mapq_migration_entry(source_path, source_sha256, removed, argv):
-    """Build one _repair_history JSON element for the mapq migration.
+# OWNER POLICY POINT (review r2, R2-1): what --apply does when the version it would
+# record cannot be verified. "refuse" stops before any write unless the caller passes
+# the override (--allow-unverified-version), which the entry records. "warn" logs and
+# writes. This constant is the only place the policy lives.
+UNVERIFIED_VERSION_POLICY = "refuse"
+_VERIFIED_REVISION_PREFIXES = ("git:", "baked:", "dist:")
 
-    `version` comes from installed package metadata, which is stale in an editable
-    install that was never refreshed (biomarker_env reports 2.11.0). `code_revision`
-    is resolved the way builds record `_build_code_revision` (git describe first),
-    so the entry still names the code that ran.
+
+def _code_sha256():
+    """SHA-256 of the two modules whose code decides a migration.
+
+    True in every run mode (git checkout, `git archive` copy, wheel, container),
+    needs no subprocess, and names the code even when `version` is stale.
     """
+    from fragments_h5 import fragments_h5 as fh5_module
+
+    digests = {}
+    for module_file in (__file__, fh5_module.__file__):
+        h = hashlib.sha256()
+        with open(module_file, "rb") as f:
+            h.update(f.read())
+        digests[os.path.basename(module_file)] = h.hexdigest()
+    return digests
+
+
+def _source_tree_version():
+    """The version in the source tree's pyproject.toml, or None outside a source tree."""
+    path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "pyproject.toml",
+    )
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        return None
+    if not re.search(r'^name\s*=\s*"fragments[-_]h5"', text, re.M):
+        return None
+    m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
+    return m.group(1) if m else None
+
+
+def _provenance_problem(version, code_revision, source_version):
+    """Why the recorded version cannot be trusted, or None when it can."""
+    if not (code_revision or "").startswith(_VERIFIED_REVISION_PREFIXES):
+        return (
+            f"code_revision {code_revision!r} is not git:/baked:/dist: (a git archive "
+            "copy, a stale editable install, or git describe timing out)"
+        )
+    if source_version is not None and source_version != version:
+        return (
+            f"installed metadata says {version} but the source tree's pyproject.toml "
+            f"says {source_version} (refresh the install)"
+        )
+    return None
+
+
+def migration_provenance():
+    """Resolve what a migration entry records about the code that ran. Call once per run."""
     from fragments_h5.fragments_h5 import _resolve_build_code_revision
 
     try:
         version = importlib.metadata.version("fragments-h5")
     except importlib.metadata.PackageNotFoundError:
         version = "unknown"
+    code_revision = _resolve_build_code_revision()
     return {
-        "tool": "migrate-fragments-h5-mapq",
         "version": version,
-        "code_revision": _resolve_build_code_revision(),
+        "code_revision": code_revision,
+        "code_sha256": _code_sha256(),
+        "provenance_problem": _provenance_problem(
+            version, code_revision, _source_tree_version()
+        ),
+    }
+
+
+class UnverifiedVersion(RepairAbort):
+    """--apply refused: the version it would record cannot be verified."""
+
+
+def _enforce_provenance_policy(provenance, allow_unverified_version):
+    """Raise UnverifiedVersion, or log, per UNVERIFIED_VERSION_POLICY."""
+    problem = provenance["provenance_problem"]
+    if problem is None:
+        return
+    if allow_unverified_version or UNVERIFIED_VERSION_POLICY == "warn":
+        logger.warning("writing an unverified version into history: %s", problem)
+        return
+    raise UnverifiedVersion(
+        f"refusing --apply: {problem}. The history entry would name the wrong code. "
+        "Pass --allow-unverified-version to write anyway (recorded in the entry)"
+    )
+
+
+def build_mapq_migration_entry(source_path, source_sha256, removed, argv,
+                               provenance=None, allow_unverified_version=False):
+    """Build one _repair_history JSON element for the mapq migration.
+
+    `version` comes from installed package metadata and `code_revision` from
+    `_resolve_build_code_revision`. Either can be stale: a never-refreshed editable
+    install reports 2.11.0, and code_revision falls back to that same metadata from
+    a `git archive` copy or when `git describe` times out under load. `code_sha256`
+    always names the code that ran. When the version is unverified the entry says
+    so in `provenance_problem`, and `provenance_override` records whether the
+    caller overrode the refusal.
+    """
+    if provenance is None:
+        provenance = migration_provenance()
+    entry = {
+        "tool": "migrate-fragments-h5-mapq",
+        "version": provenance["version"],
+        "code_revision": provenance["code_revision"],
+        "code_sha256": provenance["code_sha256"],
         "argv": argv,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "reason": (
@@ -1542,6 +1642,10 @@ def build_mapq_migration_entry(source_path, source_sha256, removed, argv):
         "source_path": source_path,
         "source_sha256": source_sha256,
     }
+    if provenance["provenance_problem"] is not None:
+        entry["provenance_problem"] = provenance["provenance_problem"]
+        entry["provenance_override"] = bool(allow_unverified_version)
+    return entry
 
 
 def _copy_without_mapq(src, dst):
@@ -1623,20 +1727,27 @@ def _fsync_dir(path):
         os.close(fd)
 
 
-def migrate_mapq_file(input_path, output_path, apply=False, argv=None):
+def migrate_mapq_file(input_path, output_path, apply=False, argv=None,
+                      provenance=None, allow_unverified_version=False):
     """Migrate one file. Returns a report dict; never modifies input_path.
 
     Statuses: skipped_no_mapq / skipped_real_mapq (nothing written, so a re-run on
     a migrated file is a no-op), dry_run_would_migrate, migrated. A real_mapq report
     lists any all-255 contigs in `sentinel_only_contigs`; such a file is skipped.
 
-    With apply=True the copy is built in a hidden temp file beside output_path,
-    verified, fsynced, then hard-linked into place, which fails if output_path
-    already exists. No file ever appears at output_path unless it passed
-    verification. The temp file is removed on any Python exception (including
-    KeyboardInterrupt, and SIGTERM once migrate_mapq_main has turned it into
-    SystemExit); SIGKILL, or SIGTERM in a caller that installs no handler, leaves
-    the hidden `.<basename>.*.partial` behind.
+    With apply=True, `provenance` (from migration_provenance(), resolved here when
+    None) must be verified or UnverifiedVersion is raised before anything is
+    written, unless allow_unverified_version (see UNVERIFIED_VERSION_POLICY). A dry
+    run records nothing and needs no provenance.
+
+    The copy is built in a hidden temp file beside output_path, verified, fsynced,
+    then hard-linked into place, which fails if output_path already exists. No file
+    ever appears at output_path unless it passed verification. The temp file is
+    removed on any Python exception (including KeyboardInterrupt, and SIGTERM or
+    SIGHUP once migrate_mapq_main has turned them into SystemExit). SIGKILL, a
+    signal in a caller that installs no handler, or a signal delivered only to a
+    wrapper process (`bash -c`, `micromamba run`) leaves the hidden
+    `.<basename>.*.partial` behind.
     """
     if input_path.startswith("s3://"):
         raise RepairAbort("S3 inputs are not supported; download the file first")
@@ -1676,6 +1787,9 @@ def migrate_mapq_file(input_path, output_path, apply=False, argv=None):
     if not apply:
         report["status"] = "dry_run_would_migrate"
         return report
+    if provenance is None:
+        provenance = migration_provenance()
+    _enforce_provenance_policy(provenance, allow_unverified_version)
 
     out_dir = os.path.dirname(os.path.abspath(output_path))
     fd, tmp_path = tempfile.mkstemp(
@@ -1698,6 +1812,7 @@ def migrate_mapq_file(input_path, output_path, apply=False, argv=None):
             write_repair_history(dst, build_mapq_migration_entry(
                 os.path.abspath(input_path), source_sha256, removed,
                 list(sys.argv if argv is None else argv),
+                provenance, allow_unverified_version,
             ))
         if compute_file_sha256(input_path) != source_sha256:
             raise RepairAbort("input changed while it was being migrated")
@@ -1733,6 +1848,12 @@ def parse_migrate_mapq_args(argv=None):
     parser.add_argument(
         "--apply", action="store_true", help="Write the migrated copies.",
     )
+    parser.add_argument(
+        "--allow-unverified-version", action="store_true",
+        help="With --apply, write even when the version recorded in history cannot "
+             "be verified (stale editable install, no git revision). The entry "
+             "records the override.",
+    )
     args = parser.parse_args(argv)
     if args.apply and not args.output_dir:
         parser.error("--output-dir is required with --apply")
@@ -1750,7 +1871,11 @@ def parse_migrate_mapq_args(argv=None):
 
 
 def _stale_partials(output_dir, basename):
-    """Hidden temp files a killed run left beside `basename` in output_dir."""
+    """Hidden temp files beside `basename` in output_dir.
+
+    Each belongs to a killed run or to a run still in progress; the name cannot
+    tell which, so callers report the age and delete nothing.
+    """
     prefix = "." + basename + "."
     try:
         names = os.listdir(output_dir)
@@ -1762,9 +1887,13 @@ def _stale_partials(output_dir, basename):
     )
 
 
-def _raise_on_sigterm(signum, frame):
+def _raise_on_signal(signum, frame):
     # SystemExit unwinds through migrate_mapq_file's finally, removing its temp file.
     raise SystemExit(128 + signum)
+
+
+# SIGHUP: a closed terminal or a dropped ssh session.
+_CLEANUP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 
 def migrate_mapq_main(argv=None):
@@ -1773,7 +1902,16 @@ def migrate_mapq_main(argv=None):
     logging.basicConfig(
         format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO,
     )
-    previous = signal.signal(signal.SIGTERM, _raise_on_sigterm)
+    provenance = None
+    if args.apply:
+        # Resolved once, so every file in the run records the same code.
+        provenance = migration_provenance()
+        try:
+            _enforce_provenance_policy(provenance, args.allow_unverified_version)
+        except UnverifiedVersion as e:
+            print(f"migrate-fragments-h5-mapq: error: {e}", file=sys.stderr)
+            sys.exit(2)
+    previous = {s: signal.signal(s, _raise_on_signal) for s in _CLEANUP_SIGNALS}
     try:
         failed = 0
         for path in args.inputs:
@@ -1781,12 +1919,23 @@ def migrate_mapq_main(argv=None):
             stale = []
             if args.output_dir:
                 out = os.path.join(args.output_dir, os.path.basename(path))
-                # Reported, not removed: a concurrent run may own the file.
+                # Reported, not removed: a run still in progress may own the file.
                 stale = _stale_partials(args.output_dir, os.path.basename(path))
                 for p in stale:
-                    logger.warning("stale temp file from an interrupted run: %s", p)
+                    try:
+                        age = f"{time.time() - os.path.getmtime(p):.0f}s"
+                    except OSError:
+                        age = "unknown"
+                    logger.warning(
+                        "temp file from another run, interrupted or still running "
+                        "(modified %s ago): %s", age, p,
+                    )
             try:
-                report = migrate_mapq_file(path, out, apply=args.apply, argv=record_argv)
+                report = migrate_mapq_file(
+                    path, out, apply=args.apply, argv=record_argv,
+                    provenance=provenance,
+                    allow_unverified_version=args.allow_unverified_version,
+                )
             except Exception as e:
                 # One bad file must not cost the rest of the batch its report.
                 failed += 1
@@ -1798,7 +1947,8 @@ def migrate_mapq_main(argv=None):
                 report["stale_partials"] = stale
             print(json.dumps(report), flush=True)
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for s, handler in previous.items():
+            signal.signal(s, handler)
     if failed:
         sys.exit(1)
 

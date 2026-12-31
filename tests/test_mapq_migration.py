@@ -73,6 +73,21 @@ def _forge_sentinel(path, fill=None):
     return path
 
 
+_REAL_PROVENANCE_PROBLEM = repair._provenance_problem
+
+
+@pytest.fixture(autouse=True)
+def verified_provenance(monkeypatch):
+    """Treat the version as verified, so --apply tests run in any env.
+
+    The suite env's editable install is stale (2.11.0), and the Batch suite runs
+    from a `git archive` copy, so the real check refuses --apply there. Only the
+    verdict is patched: version, code_revision and code_sha256 are still the real
+    values. TestProvenance restores the real check.
+    """
+    monkeypatch.setattr(repair, "_provenance_problem", lambda *a: None)
+
+
 @pytest.fixture
 def no_mapq(tmp_path):
     return _build(tmp_path, "no_mapq", ROWS_6COL)
@@ -167,7 +182,10 @@ class TestClassify:
     def test_phantom_row_on_sentinel_file_is_refused(self, sentinel):
         """F1: [255.., [0,0]] must not classify real_mapq and be skipped silently."""
         _append_phantom(sentinel)
-        with pytest.raises(RepairAbort, match="repair-fragments-h5-gc first"):
+        with pytest.raises(
+            RepairAbort,
+            match=r"repair-fragments-h5-gc --local-file FILE --apply.*IN PLACE",
+        ):
             _classify(sentinel)
 
     def test_phantom_row_after_gc_truncation_is_sentinel_only(self, sentinel):
@@ -311,12 +329,22 @@ class TestApply:
                     f["data"]["chr6b"][name][()], g["data"]["chr6b"][name][()]
                 )
 
-    def test_history_records_code_revision(self, sentinel, out_dir):
+    def test_history_records_code_sha256(self, sentinel, out_dir):
+        """R2-1/R2-2: the entry names the code that ran by content, in any run mode."""
         out = os.path.join(out_dir, "m.h5")
         migrate_mapq_file(sentinel, out, apply=True)
         with h5py.File(out, "r") as f:
             entry = json.loads(f.attrs["_repair_history"])[-1]
-        assert "code_revision" in entry
+        import hashlib
+        from fragments_h5 import fragments_h5 as fh5_module
+        expected = {}
+        for path in (repair.__file__, fh5_module.__file__):
+            with open(path, "rb") as f:
+                expected[os.path.basename(path)] = hashlib.sha256(f.read()).hexdigest()
+        assert entry["code_sha256"] == expected
+        assert set(expected) == {"repair.py", "fragments_h5.py"}
+        assert "provenance_problem" not in entry
+        assert "provenance_override" not in entry
 
     def test_output_directory_is_fsynced(self, sentinel, out_dir, monkeypatch):
         synced = []
@@ -378,6 +406,37 @@ class TestSafety:
             migrate_mapq_file(sentinel, os.path.join(out_dir, "m.h5"), apply=True)
         assert _dir_listing(out_dir) == []
 
+    def test_verification_reads_past_the_first_block(self, sentinel, out_dir, monkeypatch):
+        """R2-5: a corrupt row beyond the first _SCAN_ROWS block is still caught."""
+        monkeypatch.setattr(repair, "_SCAN_ROWS", 2)
+        real_copy = repair._copy_without_mapq
+
+        def corrupt_tail(src, dst):
+            removed = real_copy(src, dst)
+            assert dst["data"]["chr6"]["starts"].shape[0] > 2
+            dst["data"]["chr6"]["starts"][2] += 1
+            return removed
+
+        monkeypatch.setattr(repair, "_copy_without_mapq", corrupt_tail)
+        with pytest.raises(RepairAbort, match="differs after copy"):
+            migrate_mapq_file(sentinel, os.path.join(out_dir, "m.h5"), apply=True)
+        assert _dir_listing(out_dir) == []
+
+    def test_input_changed_during_copy_is_refused(self, sentinel, out_dir, monkeypatch):
+        """R2-5: the post-copy SHA-256 re-check of the input."""
+        real_copy = repair._copy_without_mapq
+
+        def copy_then_touch_input(src, dst):
+            removed = real_copy(src, dst)
+            with open(sentinel, "ab") as f:
+                f.write(b"\0")
+            return removed
+
+        monkeypatch.setattr(repair, "_copy_without_mapq", copy_then_touch_input)
+        with pytest.raises(RepairAbort, match="input changed"):
+            migrate_mapq_file(sentinel, os.path.join(out_dir, "m.h5"), apply=True)
+        assert _dir_listing(out_dir) == []
+
     def test_read_only_input_is_migrated(self, sentinel, out_dir):
         os.chmod(sentinel, stat.S_IRUSR | stat.S_IRGRP)
         try:
@@ -415,13 +474,16 @@ class TestSafety:
             migrate_mapq_file(sentinel, os.path.join(out_dir, "m.h5"), apply=True)
         assert _dir_listing(out_dir) == []
 
-    def test_sigterm_leaves_no_partial(self, sentinel, out_dir):
-        """F2: the CLI turns SIGTERM into SystemExit so the temp file is removed."""
+    @pytest.mark.parametrize("signame", ["SIGTERM", "SIGHUP"])
+    def test_signal_leaves_no_partial(self, sentinel, out_dir, signame):
+        """F2, R2-6: the CLI turns SIGTERM and SIGHUP into SystemExit, so the temp
+        file is removed."""
         script = (
             "import os, signal, sys, time\n"
             "from fragments_h5 import repair\n"
+            "repair._provenance_problem = lambda *a: None\n"
             "def stall(*a, **k):\n"
-            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            f"    os.kill(os.getpid(), signal.{signame})\n"
             "    time.sleep(30)\n"
             "repair.write_repair_history = stall\n"
             "repair.migrate_mapq_main(sys.argv[1:])\n"
@@ -430,8 +492,15 @@ class TestSafety:
             [sys.executable, "-c", script, sentinel, "--apply", "--output-dir", out_dir],
             capture_output=True, text=True, timeout=60,
         )
-        assert r.returncode == 128 + 15, r.stderr
+        import signal
+        assert r.returncode == 128 + getattr(signal, signame), r.stderr
         assert _dir_listing(out_dir) == []
+
+    def test_signal_handlers_are_restored(self, sentinel, out_dir):
+        import signal
+        before = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+        migrate_mapq_main([sentinel, "--apply", "--output-dir", out_dir])
+        assert {s: signal.getsignal(s) for s in before} == before
 
     def test_s3_input_is_refused(self):
         with pytest.raises(RepairAbort, match="S3"):
@@ -439,13 +508,20 @@ class TestSafety:
 
 
 class TestCli:
-    def test_apply_requires_output_dir(self, sentinel):
-        with pytest.raises(SystemExit):
+    # Parser refusals exit 2 with the parser's message. A bare SystemExit assertion
+    # would also pass on the runtime fallbacks and the per-file except (exit 1),
+    # which is how mutants R23, R25 and R26 survived review r2.
+    def test_apply_requires_output_dir(self, sentinel, capsys):
+        with pytest.raises(SystemExit) as exc:
             migrate_mapq_main([sentinel, "--apply"])
+        assert exc.value.code == 2
+        assert "--output-dir is required with --apply" in capsys.readouterr().err
 
-    def test_output_dir_may_not_be_an_input_dir(self, sentinel):
-        with pytest.raises(SystemExit):
+    def test_output_dir_may_not_be_an_input_dir(self, sentinel, capsys):
+        with pytest.raises(SystemExit) as exc:
             migrate_mapq_main([sentinel, "--apply", "--output-dir", os.path.dirname(sentinel)])
+        assert exc.value.code == 2
+        assert "--output-dir is the directory of input" in capsys.readouterr().err
 
     def test_mixed_batch_reports_each_file(
         self, sentinel, no_mapq, real_mapq, out_dir, capsys
@@ -496,20 +572,23 @@ class TestCli:
             return real(path, *a, **k)
 
         monkeypatch.setattr(repair, "migrate_mapq_file", flaky)
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit) as exc:
             migrate_mapq_main([sentinel, no_mapq])
+        assert exc.value.code == 1
         lines = [json.loads(l) for l in capsys.readouterr().out.splitlines()]
         assert [l["status"] for l in lines] == ["error", "skipped_no_mapq"]
         assert lines[0]["error"] == "ValueError: boom"
 
-    def test_duplicate_basenames_are_refused(self, sentinel, tmp_path, out_dir):
+    def test_duplicate_basenames_are_refused(self, sentinel, tmp_path, out_dir, capsys):
         other = tmp_path / "elsewhere"
         other.mkdir()
         twin = str(other / os.path.basename(sentinel))
         with open(sentinel, "rb") as a, open(twin, "wb") as b:
             b.write(a.read())
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit) as exc:
             migrate_mapq_main([sentinel, twin, "--output-dir", out_dir])
+        assert exc.value.code == 2
+        assert "share a basename" in capsys.readouterr().err
 
     def test_explicit_argv_is_recorded(self, sentinel, out_dir, capsys):
         """L2: history records the argv given, not the process's sys.argv."""
@@ -520,13 +599,95 @@ class TestCli:
             entry = json.loads(f.attrs["_repair_history"])[-1]
         assert entry["argv"] == ["migrate-fragments-h5-mapq", *argv]
 
-    def test_stale_partial_is_reported_not_removed(self, sentinel, out_dir, capsys):
+    def test_stale_partial_is_reported_not_removed(
+        self, sentinel, out_dir, capsys, caplog
+    ):
         stale = os.path.join(out_dir, "." + os.path.basename(sentinel) + ".abc.partial")
         open(stale, "w").close()
+        other = os.path.join(out_dir, ".other.h5.abc.partial")
+        open(other, "w").close()
         migrate_mapq_main([sentinel, "--output-dir", out_dir])
         line = json.loads(capsys.readouterr().out)
         assert line["stale_partials"] == [stale]
         assert os.path.exists(stale)
+        # R2-3: the file may belong to a run that is still going.
+        assert "interrupted or still running" in caplog.text
+        assert re.search(r"modified \d+s ago", caplog.text)
+
+
+class TestProvenance:
+    """R2-1: --apply refuses to write a version it cannot verify."""
+
+    @pytest.fixture(autouse=True)
+    def real_check(self, monkeypatch):
+        monkeypatch.setattr(repair, "_provenance_problem", _REAL_PROVENANCE_PROBLEM)
+
+    @pytest.mark.parametrize("version,revision,source,verified", [
+        ("2.11.0", "dist-editable:2.11.0", None, False),
+        ("2.11.0", None, None, False),
+        ("3.0.0", "git:v3.0.0-3-gc9a1b6b", "3.0.0", True),
+        ("2.11.0", "git:v3.0.0-3-gc9a1b6b", "3.0.0", False),
+        ("3.0.0", "dist:3.0.0", "3.0.0", True),
+        ("3.0.0", "baked:abc1234", None, True),
+    ])
+    def test_problem_rules(self, version, revision, source, verified):
+        assert (repair._provenance_problem(version, revision, source) is None) == verified
+
+    def test_apply_refused_when_git_fails(self, sentinel, out_dir, monkeypatch, capsys):
+        """The git step times out (as measured at 5.01 s under load) and the
+        installed metadata disagrees with the source tree: --apply writes nothing."""
+        from fragments_h5 import fragments_h5 as fh5_module
+
+        def git_times_out(cmd, *a, **k):
+            raise subprocess.TimeoutExpired(cmd, 5)
+
+        monkeypatch.setattr(fh5_module.subprocess, "run", git_times_out)
+        import importlib.metadata
+        monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.11.0")
+        monkeypatch.setattr(repair, "_source_tree_version", lambda: "3.0.0")
+        assert not (fh5_module._resolve_build_code_revision() or "").startswith("git:")
+        before = compute_file_sha256(sentinel)
+        with pytest.raises(SystemExit) as exc:
+            migrate_mapq_main([sentinel, "--apply", "--output-dir", out_dir])
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "refusing --apply" in err and "--allow-unverified-version" in err
+        assert _dir_listing(out_dir) == []
+        assert compute_file_sha256(sentinel) == before
+
+    def test_library_apply_refused(self, sentinel, out_dir, monkeypatch):
+        monkeypatch.setattr(repair, "_provenance_problem", lambda *a: "forced")
+        with pytest.raises(repair.UnverifiedVersion, match="forced"):
+            migrate_mapq_file(sentinel, os.path.join(out_dir, "m.h5"), apply=True)
+        assert _dir_listing(out_dir) == []
+
+    def test_dry_run_needs_no_provenance(self, sentinel, out_dir, monkeypatch, capsys):
+        monkeypatch.setattr(repair, "_provenance_problem", lambda *a: "forced")
+        migrate_mapq_main([sentinel, "--output-dir", out_dir])
+        assert json.loads(capsys.readouterr().out)["status"] == "dry_run_would_migrate"
+
+    def _entry(self, out_dir, sentinel):
+        with h5py.File(os.path.join(out_dir, os.path.basename(sentinel)), "r") as f:
+            return json.loads(f.attrs["_repair_history"])[-1]
+
+    def test_override_is_recorded(self, sentinel, out_dir, monkeypatch, capsys):
+        monkeypatch.setattr(repair, "_provenance_problem", lambda *a: "forced")
+        migrate_mapq_main(
+            [sentinel, "--apply", "--output-dir", out_dir, "--allow-unverified-version"]
+        )
+        assert json.loads(capsys.readouterr().out)["status"] == "migrated"
+        entry = self._entry(out_dir, sentinel)
+        assert entry["provenance_problem"] == "forced"
+        assert entry["provenance_override"] is True
+
+    def test_warn_policy_writes_and_records(self, sentinel, out_dir, monkeypatch, capsys):
+        """The owner may soften the refusal to a warning by this one constant."""
+        monkeypatch.setattr(repair, "_provenance_problem", lambda *a: "forced")
+        monkeypatch.setattr(repair, "UNVERIFIED_VERSION_POLICY", "warn")
+        migrate_mapq_main([sentinel, "--apply", "--output-dir", out_dir])
+        entry = self._entry(out_dir, sentinel)
+        assert entry["provenance_problem"] == "forced"
+        assert entry["provenance_override"] is False
 
     def test_console_script_resolves(self):
         """pyproject's entry point names migrate_mapq_main.

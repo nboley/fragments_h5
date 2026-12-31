@@ -50,25 +50,58 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
     output, verified (root attrs, every object and attr, every dataset value, no `mapq`
     left), fsynced, hard-linked into place, and the directory is fsynced. No file
     appears at the output path unless it passed verification. A failed check, an
-    exception, Ctrl-C or SIGTERM removes the temp file. **SIGKILL cannot be caught and
-    leaves the `.partial` file** (Batch Spot reclaim sends SIGTERM, then SIGKILL after a
-    grace period). The next run over that directory reports such files in a
-    `stale_partials` field and a warning, and does not delete them; remove them by hand.
-  - The copy carries a `_repair_history` entry: tool, version, code revision, argv,
-    timestamp, the removed dataset paths, and the source path and SHA-256. `version` is
-    read from installed package metadata, so a stale editable install records a wrong
-    one (`biomarker_env` reports 2.11.0); `code_revision` is resolved like
-    `_build_code_revision` (git describe first). Refresh the install before migrating.
+    exception, Ctrl-C, SIGTERM or SIGHUP (a closed terminal or dropped ssh session)
+    removes the temp file. **SIGKILL cannot be caught and leaves the `.partial` file.**
+    **The cleanup needs the signal to reach the Python process itself.** A signal sent
+    only to a wrapper (`bash -c '...'`, `micromamba run`) kills the wrapper and leaves
+    Python running on as an orphan; this was observed with `bash -c`. Batch runs its
+    command under such wrappers, so a Spot reclaim's SIGTERM probably never reaches the
+    handler, and the SIGKILL after the grace period then leaves the `.partial`. Start
+    the tool with `exec migrate-fragments-h5-mapq ...` inside a wrapper script so it
+    replaces the shell. Each later run over that directory reports `.partial` files for
+    the same basename in a `stale_partials` field and a warning with the file's age. It
+    cannot tell a killed run's file from one a concurrent run is still writing, so it
+    deletes nothing; remove them by hand once no run is active.
+  - The copy carries a `_repair_history` entry: tool, version, code revision, a
+    SHA-256 of `repair.py` and `fragments_h5.py` (`code_sha256`), argv, timestamp, the
+    removed dataset paths, and the source path and SHA-256. `version` comes from
+    installed package metadata and `code_revision` from the `_build_code_revision`
+    resolver. **Both can be stale**: a never-refreshed editable install reports 2.11.0
+    (`biomarker_env` does), and `code_revision` falls back to that same metadata
+    (`dist-editable:2.11.0`) when run from a `git archive` copy or when `git describe`
+    exceeds its 5 s timeout, which was measured under host load. `code_sha256` names the
+    code in every run mode.
+  - **`--apply` refuses to run when the version cannot be verified**: `code_revision`
+    is not `git:`, `baked:` or `dist:`, or the installed version differs from the source
+    tree's `pyproject.toml`. It exits 2 before reading any input. Refresh the install
+    (`pip install -e .` in the env that runs the tool), or pass
+    `--allow-unverified-version`; the entry then records `provenance_problem` and
+    `provenance_override: true`. A dry run writes no record and is never refused. The
+    refuse-or-warn choice is one constant, `UNVERIFIED_VERSION_POLICY` in `repair.py`.
   - A re-run on a migrated file reports `skipped_no_mapq` and writes nothing.
   - A `real_mapq` file whose other contigs are all 255 is skipped; the report names
     those contigs in `sentinel_only_contigs`.
   - A file that is not a fragments H5 (no `data` group) is reported as an error, and
     the rest of the batch still runs. The exit code is 1 if any file errored.
-  - **Run `repair-fragments-h5-gc` first on files built from unreleased `main` between
-    `caddb89` (2025-11-19) and `778f4d1` (2025-12-17).** Those carry a phantom trailing
+  - **Files built from unreleased `main` between `caddb89` (2025-11-19) and `778f4d1`
+    (2025-12-17) need `repair-fragments-h5-gc` first.** Those carry a phantom trailing
     row with `mapq=[0,0]`, so a sentinel-only file reads as `real_mapq`. The tool
     refuses such a file with an error that says so, rather than skipping it. No tagged
     release carries the row (`docs/architecture/gc_repair_tool_design.md` §2.2.1).
+    Unlike this tool, **the GC repair edits the file in place**, so run it on a copy:
+    ```bash
+    cp a.h5 work/a.h5
+    repair-fragments-h5-gc --local-file work/a.h5 --apply \
+        --fasta GRCh38.fa --expect-fasta-sha256 <sha256 of GRCh38.fa>   # both needed if the file has gc
+    migrate-fragments-h5-mapq work/a.h5 --apply --output-dir migrated/
+    ```
+    `--max-files` defaults to 1, so several `--local-file` arguments process only the
+    first unless `--max-files N` is given. Its `--local-file` help says "for testing";
+    whether that is a sanctioned operator path is an open owner question. **The copy
+    matters**: on a forged phantom-row file whose `fragment_length_counts[0]` did not
+    count the row, the GC repair truncated the file, stamped its history, and only then
+    reported ABORT with exit 1. Whether real phantom-row builds have that shape is not
+    known. Treat an ABORT from it as a modified file.
   - S3 inputs and S3 `--output-dir` are refused. For files on S3, per file: download,
     run the dry run, `--apply` into a local directory, check the copy, then upload it
     over the original key. The tool does not do the upload, because that replaces the
@@ -121,9 +154,10 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
   them. These hold only 255 sentinels (`sentinel_only`):
   - TSV/BED builds with fewer than 8 columns, at every pre-3.0.0 version;
   - **8-column TSV/BED builds with 2.13.3 or earlier.** The MAPQ parsing commit is not
-    in their history, and a real v2.13.3 build of an 8-column TSV is sentinel-only
-    (`em_evidence/single-end-mapq/migration/legacy_probe.log`). The 3.0.0 notes first
-    said "fewer than 8 columns" only, which is too narrow.
+    in their history. An 8-column TSV built with the real v2.13.3 builder (from
+    `git archive v2.13.3`) has a `mapq` dataset holding only 255; the same TSV built
+    with v2.16.0 holds the real values `[[30, 40], [60, 0]]`. The 3.0.0 notes first said
+    "fewer than 8 columns" only, which is too narrow.
 
   These carry real MAPQ and are not affected: 8-column TSV/BED builds with 2.14.0 to
   2.16.0 (MAPQ parsing arrived in `0fc8ca9`, merged as `0b2178d`, the v2.14.0 tag;

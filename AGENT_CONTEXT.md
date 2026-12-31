@@ -621,13 +621,21 @@ Contract, in brief (RELEASE.md "Unreleased" is the full one):
 - It **copies rather than deleting in place**, though the owner's ruling said "delete":
   an in-place `del` does not reclaim HDF5 space and an interrupted in-place edit could
   damage the only copy. The copy goes to a hidden `.partial` beside the output, is
-  verified, fsynced and hard-linked into place. SIGTERM is turned into `SystemExit` so
-  the temp is removed; SIGKILL leaves it, and the next run reports it as
-  `stale_partials` without deleting it.
-- **Order relative to the GC repair:** run `repair-fragments-h5-gc` first on builds from
-  2025-11-19..2025-12-17. The phantom row's `mapq=[0,0]` would otherwise make a
-  sentinel-only file read `real_mapq`; `classify_mapq` raises `RepairAbort` instead of
-  letting it be skipped silently.
+  verified, fsynced and hard-linked into place. SIGTERM and SIGHUP are turned into
+  `SystemExit` so the temp is removed; SIGKILL leaves it, and so does a signal that
+  reaches only a `bash -c` / `micromamba run` wrapper (use `exec`). The next run
+  reports it as `stale_partials`, with its age, without deleting it.
+- **Provenance:** history records `version`, `code_revision` and `code_sha256` (SHA-256
+  of `repair.py` and `fragments_h5.py`, true in every run mode). `--apply` refuses
+  (exit 2) when `code_revision` is not `git:`/`baked:`/`dist:` or the installed version
+  differs from `pyproject.toml`, unless `--allow-unverified-version`, which the entry
+  records. Policy constant: `repair.UNVERIFIED_VERSION_POLICY` (owner may set "warn").
+  Tests in `test_mapq_migration.py` patch only the verdict (`_provenance_problem`)
+  through an autouse fixture, because the suite env's editable install is stale.
+- **Order relative to the GC repair:** run `repair-fragments-h5-gc` first, on a copy
+  (it edits in place), on builds from 2025-11-19..2025-12-17. The phantom row's
+  `mapq=[0,0]` would otherwise make a sentinel-only file read `real_mapq`;
+  `classify_mapq` raises `RepairAbort` instead of letting it be skipped silently.
 - Local files only. For S3: download, migrate into a local dir, check, upload over the
   key yourself.
 - For an 8-column TSV source built with <= 2.13.3, a 3.0.0 rebuild recovers real MAPQ;
