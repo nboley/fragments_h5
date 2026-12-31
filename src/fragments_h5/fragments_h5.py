@@ -194,6 +194,26 @@ def _resolve_input_path(path):
     return os.path.abspath(path)
 
 
+def _read_pyproject_version():
+    """Read the version from pyproject.toml adjacent to this source tree.
+
+    Returns the version string, or None if the file cannot be read or parsed.
+    """
+    pkg_dir = os.path.dirname(__file__)
+    pyproject = os.path.join(pkg_dir, os.pardir, os.pardir, "pyproject.toml")
+    try:
+        with open(pyproject) as fh:
+            for line in fh:
+                stripped = line.strip()
+                if stripped.startswith("version"):
+                    # version = "3.0.1"
+                    _, _, val = stripped.partition("=")
+                    return val.strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return None
+
+
 def _resolve_build_code_revision():
     """Determine a self-labeling build code revision string.
 
@@ -201,7 +221,7 @@ def _resolve_build_code_revision():
     1. git describe (if running from a git-tracked file) -> "git:..."
     2. Baked revision from _build_revision.py (container builds) -> "baked:..."
     3. Non-editable install dist-info -> "dist:..."
-    4. Editable install dist-info -> "dist-editable:..."
+    4. Editable install: pyproject.toml version -> "dist-editable:..."
     5. All fail -> None
     """
     pkg_dir = os.path.dirname(__file__)
@@ -245,7 +265,6 @@ def _resolve_build_code_revision():
     # Step 3 / Step 4: dist-info fallback.
     try:
         dist_version = importlib.metadata.version("fragments-h5")
-        # Determine if this is an editable install via PEP 610 direct_url.json.
         editable = False
         try:
             dist = importlib.metadata.distribution("fragments-h5")
@@ -255,7 +274,10 @@ def _resolve_build_code_revision():
         except Exception:
             pass
         if editable:
-            return "dist-editable:" + dist_version
+            # Editable dist-info goes stale on version bumps.  Prefer
+            # the version from pyproject.toml in the source tree.
+            source_version = _read_pyproject_version()
+            return "dist-editable:" + (source_version or dist_version)
         return "dist:" + dist_version
     except Exception:
         pass

@@ -15,7 +15,9 @@ import pytest
 
 from fragments_h5.fragments_h5 import (
     build_fragments_h5, FragmentsH5, _resolve_build_code_revision,
+    _read_pyproject_version,
 )
+from fragments_h5.repair import _get_version
 import fragments_h5.fragments_h5 as fh5_module
 import fragments_h5.main as main_module
 
@@ -585,3 +587,73 @@ def test_revision_old_file_degradation():
 
         with FragmentsH5(h5_path) as fh5:
             assert fh5.build_code_revision is None
+
+
+# --- _read_pyproject_version and stale-dist-info tests ---
+
+
+def test_read_pyproject_version_returns_current():
+    """_read_pyproject_version reads from the source tree's pyproject.toml."""
+    version = _read_pyproject_version()
+    assert version is not None
+    # Must match the version in pyproject.toml at the repo root.
+    pyproject = os.path.join(
+        os.path.dirname(fh5_module.__file__),
+        os.pardir, os.pardir, "pyproject.toml",
+    )
+    with open(pyproject) as fh:
+        for line in fh:
+            if line.strip().startswith("version"):
+                _, _, val = line.strip().partition("=")
+                expected = val.strip().strip('"').strip("'")
+                break
+    assert version == expected
+
+
+def test_editable_dist_prefers_pyproject_over_stale_metadata(monkeypatch):
+    """When dist-info reports a stale version but pyproject.toml has the
+    current one, _resolve_build_code_revision uses pyproject.toml.
+    """
+    def _no_git(*args, **kwargs):
+        raise FileNotFoundError("git")
+    monkeypatch.setattr(fh5_module.subprocess, "run", _no_git)
+    monkeypatch.delitem(sys.modules, "fragments_h5._build_revision", raising=False)
+
+    # Fake stale dist-info at 2.11.0, editable install.
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.11.0")
+    real_distribution = importlib.metadata.distribution
+
+    class _EditableDist:
+        def __init__(self, dist):
+            self._dist = dist
+        def read_text(self, name):
+            if name == "direct_url.json":
+                return json.dumps({
+                    "url": "file:///fake/checkout",
+                    "dir_info": {"editable": True},
+                })
+            return self._dist.read_text(name)
+        def __getattr__(self, name):
+            return getattr(self._dist, name)
+
+    def _fake_dist(name):
+        return _EditableDist(real_distribution(name))
+    monkeypatch.setattr(importlib.metadata, "distribution", _fake_dist)
+
+    result = _resolve_build_code_revision()
+    assert result is not None
+    assert result.startswith("dist-editable:")
+    # Must NOT contain 2.11.0 — should be the pyproject.toml version.
+    reported_version = result.split(":", 1)[1]
+    assert reported_version != "2.11.0", \
+        f"should use pyproject.toml version, not stale dist-info"
+    assert reported_version == _read_pyproject_version()
+
+
+def test_get_version_prefers_pyproject():
+    """repair._get_version() returns the pyproject.toml version even when
+    dist-info metadata is stale.
+    """
+    version = _get_version()
+    expected = _read_pyproject_version()
+    assert version == expected
