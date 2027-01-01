@@ -16,7 +16,7 @@ release artifacts.
 
 ## Current Version
 
-The version is automatically read from `pyproject.toml` (currently **3.0.1**).
+The version is automatically read from `pyproject.toml` (currently **3.1.0**).
 
 This line was stale at **2.12.1** through the v2.13.0–v2.14.0 releases. It is a hand-edited
 duplicate of a value that `pyproject.toml` already owns, so it rots silently. Treat
@@ -25,7 +25,7 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
 
 ## Changelog
 
-### Unreleased
+### v3.1.0 (2027-01-01)
 
 **Added:**
 - `migrate-fragments-h5-mapq` (`fragments_h5.repair:migrate_mapq_main`) and
@@ -80,8 +80,8 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
     reinstall from the tree you run (`pip install -e .`). A `dist-editable:` revision
     with no source tree beside the package cannot be confirmed by any reinstall; run
     from the source tree, or use a wheel or the container (`dist:`/`baked:`). The
-    container built at the merge commit with `BUILD_CODE_REVISION` is where production
-    migrations run. Otherwise pass `--allow-unverified-version`; the entry then records
+    `ghcr.io/nboley/fragments-h5:3.1.0` container, built at the `v3.1.0` tag with
+    `BUILD_CODE_REVISION`, is where production migrations run. Otherwise pass `--allow-unverified-version`; the entry then records
     `provenance_problem` and
     `provenance_override: true`. A dry run writes no record and is never refused. The
     refuse-or-warn choice is one constant, `UNVERIFIED_VERSION_POLICY` in `repair.py`.
@@ -202,7 +202,7 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
   every value reads back as -1.
 - Detect it: the file is TSV-built, has a `mapq` dataset, and every value is 255
   (`fetch_array(..., return_mapqs=True)` returns all -1). A file with real MAPQ has values
-  other than 255. `fragments_h5.repair.classify_mapq` (unreleased) does the same check in
+  other than 255. `fragments_h5.repair.classify_mapq` (released in 3.1.0) does the same check in
   blocks, without loading a whole dataset. The snippet separates three states:
   ```python
   import h5py
@@ -218,7 +218,7 @@ duplicate of a value that `pyproject.toml` already owns, so it rots silently. Tr
   ```
   Check for `sentinel_only`, never for "not real": an empty generator under `all()` is
   `True`, so a test that skips absent datasets flags every correct 3.0.0 file.
-- Remedy: `migrate-fragments-h5-mapq` (unreleased, see above). It writes a copy of the
+- Remedy: `migrate-fragments-h5-mapq` (released in 3.1.0, see v3.1.0 above). It writes a copy of the
   file without its sentinel-only `mapq` datasets, so the copy reports
   `has_mapq == False`. The all-255 dataset carries no information, so the h5 file loses
   nothing. **Migrating and rebuilding are not equivalent for every file**: for an
